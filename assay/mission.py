@@ -19,6 +19,9 @@ service, or an unexplained scan gap fails the mission.
 
 Scope: associated domains are never resolved through public DNS for probing;
 traffic goes to the IP already in scope. Authorized testing only.
+
+Every external command goes through assay.tools.run, so it is bridged into
+WSL where needed and recorded in the journal and tool-run ledger.
 """
 
 from __future__ import annotations
@@ -30,8 +33,8 @@ import shutil
 import socket
 import sqlite3
 import ssl
-import subprocess
 import sys
+import urllib.error
 import urllib.request
 import zipfile
 from collections.abc import Iterable
@@ -40,6 +43,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
+from assay import tools
 from assay.domains import registrable
 
 UA = "assay-mission/1.0"
@@ -218,15 +222,11 @@ def native_spider(start: str, max_pages: int = 150, max_depth: int = 3) -> list[
 
 
 def katana_spider(start: str, timeout: int = 180) -> list[dict]:
-    exe = shutil.which("katana")
-    if not exe:
+    if not tools.have("katana"):
         return []
-    try:
-        cp = subprocess.run([exe, "-u", start, "-silent", "-jc", "-d", "3", "-fs", "fqdn"],
-                            capture_output=True, text=True, timeout=timeout)
-    except (subprocess.TimeoutExpired, OSError):
-        return []
-    urls = sorted({l.strip() for l in cp.stdout.splitlines() if l.startswith("http")})
+    p = tools.run(["katana", "-u", start, "-silent", "-jc", "-d", "3", "-fs", "fqdn"],
+                  timeout=timeout)
+    urls = sorted({ln.strip() for ln in (p.out or "").splitlines() if ln.startswith("http")})
     return [{"url": u, "status": None, "source": "katana", "depth": None} for u in urls]
 
 
@@ -255,14 +255,9 @@ def clean_names(names: Iterable[str], apex: str) -> list[str]:
 
 def enum_subdomains(apex: str, extra: Iterable[str] = ()) -> list[str]:
     found: list[str] = list(extra)
-    exe = shutil.which("subfinder")
-    if exe:
-        try:
-            cp = subprocess.run([exe, "-d", apex, "-silent"], capture_output=True,
-                                text=True, timeout=180)
-            found += cp.stdout.splitlines()
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+    if tools.have("subfinder"):
+        p = tools.run(["subfinder", "-d", apex, "-silent"], timeout=180)
+        found += (p.out or "").splitlines()
     status, _, body = _fetch("https://crt.sh/?q=%25." + apex + "&output=json", timeout=25)
     if status == 200:
         try:
@@ -393,10 +388,7 @@ def screenshot(url: str, dest: Path, resolve_to: tuple[str, str] | None = None,
     if resolve_to:
         argv.append("--host-resolver-rules=MAP %s %s" % resolve_to)
     argv.append(url)
-    try:
-        subprocess.run(argv, capture_output=True, timeout=timeout)
-    except (subprocess.TimeoutExpired, OSError):
-        return False
+    tools.run(argv, timeout=timeout)
     return dest.exists() and dest.stat().st_size > 0
 
 
@@ -469,8 +461,10 @@ def run_scan(url: str, out: Path, codename: str, profile: str, extra: list[str])
     argv = [sys.executable, "-m", "assay", "scan", url, "-n", codename, "--out", str(out),
             "--profile", profile, "--no-open"] + extra
     print("[mission] " + " ".join(argv))
-    cp = subprocess.run(argv)
-    return "" if cp.returncode == 0 else "assay scan exited with code %d" % cp.returncode
+    p = tools.run(argv, timeout=6 * 3600)
+    if p.timed_out:
+        return "assay scan timed out"
+    return "" if p.ok else "assay scan exited with code %d" % p.rc
 
 
 def mission(url: str, out: Path, codename: str = "", profile: str = "quick",
