@@ -1,17 +1,21 @@
-"""`assay mission <url>` (or `python -m assay.mission`) - SRT-style mission run and evidence bundle.
+"""`assay mission <same arguments as assay scan>` - mission run and evidence bundle.
 
-Runs a normal `assay scan` of one URL, then adds what a mission report needs
-and the scan does not produce on its own:
+Takes exactly what `assay scan` takes (hosts, URLs, a target file, a Burp scope
+export, and every scan flag), runs that scan in this terminal so the usual
+codename and option questions appear, then adds what a mission report needs:
 
-  * spider-report.{json,txt}   crawl of the target (katana, else native)
+  * spider-report.{json,txt}   crawl of each live web origin (katana, else native)
   * subdomains.txt             only written when something is found
-  * associated domains         other base domains tied to the target's IP
-                               (reverse DNS + TLS certificate SANs), probed by
+  * associated domains         other base domains tied to each target IP
+                               (reverse DNS + TLS certificate names), probed by
                                connecting to the in-scope IP with a Host header
-  * screens/                   headless-Chromium screenshots (main URL and each
-                               associated base domain's landing page)
+  * screens/                   headless-Chromium screenshots (each web origin and
+                               each associated base domain's landing page)
   * conclusion.md              PASS/FAIL with reasons, methods and artifacts
   * mission-<codename>.zip     everything above plus report.html/activity.log
+
+Mission-only flags: --no-screens, --skip-scan (reuse an existing assay.db).
+Everything else is passed to `assay scan` unchanged.
 
 Verdict: PASS unless something is a possible finding or liability. Any CHASE
 or LOOK finding, a takeover or unregistered-domain finding, an exposed origin,
@@ -20,8 +24,8 @@ an exposed AI/ML service, or an unexplained scan gap fails the mission.
 Scope: associated domains are never resolved through public DNS for probing;
 traffic goes to the IP already in scope. Authorized testing only.
 
-Every external command goes through assay.tools.run, so it is bridged into
-WSL where needed and recorded in the journal and tool-run ledger.
+External commands go through assay.tools.run, so they are bridged into WSL
+where needed and recorded in the journal and tool-run ledger.
 """
 
 from __future__ import annotations
@@ -49,6 +53,8 @@ from assay.domains import registrable
 UA = "assay-mission/1.0"
 MUTED = ("reported", "duplicate", "false-positive", "ignored")
 CHROME_BINS = ("chromium", "chromium-browser", "google-chrome", "chrome")
+CAP = 10          # most origins / IPs / apexes a mission will work through
+_IPV4 = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 
 # Matched on the finding's module name, not its prose, so a title that merely
 # mentions "account takeover" cannot fail a mission.
@@ -130,7 +136,7 @@ def decide(findings: Iterable[dict], inventory_hosts: int, web_endpoints: int,
 
 
 def load_db(db_path: Path) -> dict:
-    out = {"findings": [], "hosts": [], "web": []}
+    out = {"findings": [], "hosts": [], "web": [], "run_targets": []}
     if not db_path.exists():
         return out
     con = sqlite3.connect(str(db_path))
@@ -154,6 +160,12 @@ def load_db(db_path: Path) -> dict:
             out["web"].append(dict(r))
     except sqlite3.DatabaseError:
         pass
+    try:
+        row = con.execute("SELECT targets FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+        if row and row["targets"]:
+            out["run_targets"] = [str(t) for t in json.loads(row["targets"])]
+    except (sqlite3.DatabaseError, ValueError, TypeError):
+        pass
     finally:
         con.close()
     return out
@@ -172,6 +184,45 @@ def open_ports(hosts: list[dict]) -> list[int]:
             except (KeyError, TypeError, ValueError):
                 continue
     return sorted(ports)
+
+
+def plan(db: dict) -> dict:
+    """What the mission-only steps should work on, derived from the scan's own DB
+    so it is correct for a file, a Burp scope export or an inline list alike."""
+    origins: list[str] = []
+
+    def add_origin(u: str) -> None:
+        p = urlsplit(u)
+        if p.scheme in ("http", "https") and p.hostname:
+            default = 443 if p.scheme == "https" else 80
+            port = ":%d" % p.port if p.port and p.port != default else ""
+            host = "[%s]" % p.hostname if ":" in p.hostname else p.hostname
+            o = "%s://%s%s/" % (p.scheme, host, port)
+            if o not in origins:
+                origins.append(o)
+
+    for w in db["web"]:
+        add_origin(w.get("url") or "")
+    if not origins:
+        for t in db["run_targets"]:
+            if "://" in t:
+                add_origin(t)
+            elif not _IPV4.match(t) and "/" not in t and not t.startswith("*"):
+                add_origin("https://" + t)
+    hosts = [h["host"] for h in db["hosts"]] + [
+        urlsplit(t).hostname or "" if "://" in t else t.lstrip("*.") for t in db["run_targets"]]
+    apexes: list[str] = []
+    for h in hosts:
+        a = registrable(h)
+        if a and a not in apexes:
+            apexes.append(a)
+    ips: dict[str, list[int]] = {}
+    for h in db["hosts"]:
+        if h.get("ip"):
+            ips.setdefault(h["ip"], [])
+            ips[h["ip"]] = sorted(set(ips[h["ip"]]) | set(open_ports([h])))
+    return {"origins": origins[:CAP], "apexes": apexes[:CAP],
+            "ips": dict(list(ips.items())[:CAP]), "all_apexes": set(apexes)}
 
 
 # --------------------------------------------------------------------------
@@ -334,18 +385,20 @@ def names_from_der(der: bytes | None) -> list[str]:
         return []
 
 
-def other_base_domains(candidates: Iterable[str], own_apex: str) -> dict[str, list[str]]:
-    """Group candidate names by registrable domain, excluding the target's."""
+def other_base_domains(candidates: Iterable[str], own_apex) -> dict[str, list[str]]:
+    """Group candidate names by registrable domain, excluding the target's own
+    (own_apex is one domain or a collection of them)."""
+    own = {own_apex} if isinstance(own_apex, str) else set(own_apex)
     groups: dict[str, set[str]] = {}
     for n in candidates:
         n = (n or "").strip().lower().lstrip("*.").rstrip(".")
         base = registrable(n)
-        if base and base != own_apex:
+        if base and base not in own:
             groups.setdefault(base, set()).add(n)
     return {k: sorted(v) for k, v in sorted(groups.items())}
 
 
-def discover_associated(ip: str, own_apex: str, ports: list[int]) -> tuple[dict, list[str]]:
+def discover_associated(ip: str, own_apex, ports: list[int]) -> tuple[dict, list[str]]:
     methods, cands = [], []
     try:
         rev = socket.gethostbyaddr(ip)
@@ -370,7 +423,7 @@ def probe_associated(ip: str, domain: str, ports: list[int]) -> list[dict]:
             if status:
                 m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
                 rows.append({"domain": domain, "scheme": scheme, "port": p, "status": status,
-                             "title": (m.group(1).strip()[:100] if m else "")})
+                             "title": (m.group(1).strip()[:100] if m else ""), "ip": ip})
                 break
     return rows
 
@@ -466,77 +519,125 @@ def bundle(folder: Path, dest: Path) -> list[str]:
 
 
 # --------------------------------------------------------------------------
-# Orchestration
+# Arguments, scan, orchestration
 # --------------------------------------------------------------------------
 
 
-def run_scan(url: str, out: Path, codename: str, profile: str, extra: list[str]) -> str:
-    argv = [sys.executable, "-m", "assay", "scan", url, "-n", codename, "--out", str(out),
-            "--profile", profile, "--no-open"] + extra
-    print("[mission] " + " ".join(argv))
-    p = tools.run(argv, timeout=6 * 3600)
-    if p.timed_out:
-        return "assay scan timed out"
-    return "" if p.ok else "assay scan exited with code %d" % p.rc
+def split_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
+    """Mission's own flags are removed; everything else is `assay scan`'s.
+
+    --out and -n/--name are read here (the mission needs to find the output
+    folder) and re-added to the scan arguments."""
+    ap = argparse.ArgumentParser(prog="assay mission", add_help=False, allow_abbrev=False)
+    ap.add_argument("--no-screens", action="store_true")
+    ap.add_argument("--skip-scan", action="store_true")
+    ap.add_argument("--out", default="assay-out")
+    ap.add_argument("-n", "--name", default="")
+    ns, rest = ap.parse_known_args(argv)
+    scan_args = list(rest) + ["--out", ns.out]
+    if ns.name:
+        scan_args += ["-n", ns.name]
+    return ns, scan_args
 
 
-def mission(url: str, out: Path, codename: str = "", profile: str = "quick",
-            screens: bool = True, extra_scan_args: list[str] | None = None,
+def find_folder(out: Path, name: str) -> Path | None:
+    """The engagement folder the scan wrote: <out>/<name>, or, when the operator
+    answered the codename prompt, the most recently updated one."""
+    if name:
+        p = out / name
+        return p if p.is_dir() else None
+    best, newest = None, -1.0
+    for p in out.glob("*/assay.db") if out.is_dir() else []:
+        m = p.stat().st_mtime
+        if m > newest:
+            best, newest = p.parent, m
+    return best
+
+
+def run_scan(scan_args: list[str]) -> str:
+    """Run `assay scan` in this process and terminal, so its questions, live
+    status and report behave exactly as they do for `assay scan`."""
+    from assay import cli
+    old = sys.argv
+    sys.argv = ["assay", "scan"] + scan_args
+    print("[mission] assay scan " + " ".join(scan_args))
+    try:
+        rc = cli.main()
+    except SystemExit as e:
+        rc = e.code
+    finally:
+        sys.argv = old
+    if rc in (None, 0):
+        return ""
+    return "assay scan exited with %s" % (rc,)
+
+
+def mission(scan_args: list[str], out: Path, name: str = "", screens: bool = True,
             skip_scan: bool = False) -> Verdict:
-    if "://" not in url:
-        url = "https://" + url
-    u = urlsplit(url)
-    host = u.hostname or ""
-    codename = codename or slug(host)
-    folder = out / codename
-    folder.mkdir(parents=True, exist_ok=True)
-    methods = ["assay scan %s (profile %s): ports, services, web checks, nuclei, CVE lookup" % (url, profile)]
+    err = "" if skip_scan else run_scan(scan_args)
+    folder = find_folder(out, name)
+    if folder is None:
+        print("[mission] no engagement folder found under %s - did the scan run?" % out)
+        return Verdict(result="FAIL", reasons=["no scan output found under %s" % out])
+    codename = folder.name
+    db = load_db(folder / "assay.db")
+    pl = plan(db)
+    methods = ["assay scan %s: ports, services, web checks, nuclei, CVE lookup" % " ".join(scan_args)]
     notes: list[str] = []
 
-    err = "" if skip_scan else run_scan(url, out, codename, profile, extra_scan_args or [])
-    db = load_db(folder / "assay.db")
-
-    # spider
-    rows = katana_spider(url)
-    tool = "katana"
-    if not rows:
-        rows, tool = native_spider(url), "native"
+    # spider: one report across every live origin
+    rows: list[dict] = []
+    tool = "native"
+    for o in pl["origins"]:
+        got = katana_spider(o)
+        if got:
+            tool = "katana"
+        else:
+            got = native_spider(o)
+        rows += got
     write_spider(rows, folder, tool)
-    methods.append("spider with %s: %d URLs" % (tool, len(rows)))
+    methods.append("spider with %s over %d origin(s): %d URLs" % (tool, len(pl["origins"]), len(rows)))
 
     # subdomains
-    apex = registrable(host)
-    names = enum_subdomains(apex, [h["host"] for h in db["hosts"]]) if apex else []
-    methods.append("subdomain enumeration (subfinder if installed, crt.sh, scan hosts): %d found" % len(names))
+    names: list[str] = []
+    for apex in pl["apexes"]:
+        names += enum_subdomains(apex, [h["host"] for h in db["hosts"]])
+    names = sorted(set(names))
+    methods.append("subdomain enumeration (subfinder if installed, crt.sh, scan hosts) over %d domain(s): %d found"
+                   % (len(pl["apexes"]), len(names)))
     write_subdomains(names, folder)
 
-    # associated domains
-    ip = next((h["ip"] for h in db["hosts"] if h["host"] == host and h.get("ip")), "") or resolve(host)
-    ports = open_ports(db["hosts"]) or [u.port or (443 if u.scheme == "https" else 80)]
-    assoc, assoc_probes = {}, []
-    if ip:
-        assoc, m = discover_associated(ip, apex, ports)
+    # associated domains, per target IP
+    assoc: dict[str, list[str]] = {}
+    assoc_probes: list[dict] = []
+    for ip, ports in pl["ips"].items():
+        ports = ports or [443]
+        found, m = discover_associated(ip, pl["all_apexes"], ports)
         methods += m
-        for base, hostnames in assoc.items():
+        for base, hostnames in found.items():
+            assoc.setdefault(base, [])
+            assoc[base] = sorted(set(assoc[base]) | set(hostnames))
             assoc_probes += probe_associated(ip, hostnames[0], ports)
-        methods.append("Host-header probing of the in-scope IP on ports %s for %d associated base domain(s)"
-                       % (",".join(map(str, ports)), len(assoc)))
-    else:
-        notes.append("target did not resolve; associated-domain discovery skipped")
+        methods.append("Host-header probing of %s on ports %s for %d associated base domain(s)"
+                       % (ip, ",".join(map(str, ports)), len(found)))
+    if not pl["ips"]:
+        notes.append("no target IPs recorded; associated-domain discovery skipped")
     (folder / "associated-domains.json").write_text(json.dumps(
-        {"ip": ip, "domains": assoc, "probes": assoc_probes}, indent=2))
+        {"ips": list(pl["ips"]), "domains": assoc, "probes": assoc_probes}, indent=2))
 
     # screenshots
     if screens:
         if not chrome_bin():
             notes.append("no headless Chromium found (install chromium); screenshots skipped")
         else:
-            ok = screenshot(url, folder / "screens" / ("main-%s.png" % slug(host)))
-            methods.append("screenshot of %s: %s" % (url, "ok" if ok else "failed"))
+            for o in pl["origins"]:
+                dest = folder / "screens" / ("main-%s.png" % slug(urlsplit(o).netloc))
+                ok = screenshot(o, dest)
+                methods.append("screenshot of %s: %s" % (o, "ok" if ok else "failed"))
             for r in assoc_probes:
                 dest = folder / "screens" / ("assoc-%s.png" % slug(r["domain"]))
                 ok = screenshot("%s://%s:%d/" % (r["scheme"], r["domain"], r["port"]), dest,
-                                resolve_to=(r["domain"], ip))
+                                resolve_to=(r["domain"], r["ip"]))
                 methods.append("screenshot of associated domain %s: %s" % (r["domain"], "ok" if ok else "failed"))
 
     v = decide(db["findings"], len(db["hosts"]), len(db["web"]), err)
@@ -544,24 +645,22 @@ def mission(url: str, out: Path, codename: str = "", profile: str = "quick",
                              "subdomains.txt", "activity.log") if (folder / n).exists()]
     artifacts += ["screens/" + p.name for p in sorted((folder / "screens").glob("*"))] \
         if (folder / "screens").is_dir() else []
-    write_conclusion(folder / "conclusion.md", url, v, ip, assoc, assoc_probes,
-                     methods, artifacts, notes)
-    added = bundle(folder, out / ("mission-%s.zip" % codename))
-    print("[mission] %s - bundle: %s (%d files)" % (v.result, out / ("mission-%s.zip" % codename), len(added)))
+    target = ", ".join(db["run_targets"][:5]) + (" ..." if len(db["run_targets"]) > 5 else "")
+    write_conclusion(folder / "conclusion.md", target or codename, v, ", ".join(pl["ips"]),
+                     assoc, assoc_probes, methods, artifacts, notes)
+    dest = out / ("mission-%s.zip" % codename)
+    added = bundle(folder, dest)
+    print("[mission] %s - bundle: %s (%d files)" % (v.result, dest, len(added)))
     return v
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="assay mission", description=__doc__.split("\n")[0])
-    ap.add_argument("url")
-    ap.add_argument("--out", default="./assay-out")
-    ap.add_argument("-n", "--name", default="")
-    ap.add_argument("--profile", default="quick", choices=("quick", "standard", "deep"))
-    ap.add_argument("--no-screens", action="store_true")
-    ap.add_argument("--skip-scan", action="store_true", help="reuse an existing assay.db")
-    ap.add_argument("--scan-arg", action="append", default=[], help="extra arg passed to `assay scan`")
-    a = ap.parse_args(argv)
-    v = mission(a.url, Path(a.out), a.name, a.profile, not a.no_screens, a.scan_arg, a.skip_scan)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if any(a in ("-h", "--help") for a in argv):
+        print(__doc__)
+        return 0
+    ns, scan_args = split_args(argv)
+    v = mission(scan_args, Path(ns.out), ns.name, not ns.no_screens, ns.skip_scan)
     return 0 if v.passed else 2
 
 
