@@ -44,7 +44,7 @@ ai = ["anthropic>=0.40"]
 dev = ["pytest>=7", "ruff>=0.5", "build", "twine"]
 
 [project.scripts]
-assay = "assay.cli:main"
+assay = "assay.entry:main"
 
 [tool.setuptools.dynamic]
 # Single source of truth: the release version lives in assay/__init__.py.

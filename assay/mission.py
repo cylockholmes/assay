@@ -1,4 +1,4 @@
-"""`python -m assay.mission <url>` - SRT-style mission run and evidence bundle.
+"""`assay mission <url>` (or `python -m assay.mission`) - SRT-style mission run and evidence bundle.
 
 Runs a normal `assay scan` of one URL, then adds what a mission report needs
 and the scan does not produce on its own:
@@ -14,8 +14,8 @@ and the scan does not produce on its own:
   * mission-<codename>.zip     everything above plus report.html/activity.log
 
 Verdict: PASS unless something is a possible finding or liability. Any CHASE
-or LOOK finding, subdomain takeover, exposed origin, unauthenticated AI
-service, or an unexplained scan gap fails the mission.
+or LOOK finding, a takeover or unregistered-domain finding, an exposed origin,
+an exposed AI/ML service, or an unexplained scan gap fails the mission.
 
 Scope: associated domains are never resolved through public DNS for probing;
 traffic goes to the IP already in scope. Authorized testing only.
@@ -49,11 +49,19 @@ from assay.domains import registrable
 UA = "assay-mission/1.0"
 MUTED = ("reported", "duplicate", "false-positive", "ignored")
 CHROME_BINS = ("chromium", "chromium-browser", "google-chrome", "chrome")
-FAIL_KEYWORDS = (
-    ("takeover", "possible subdomain takeover"),
+
+# Matched on the finding's module name, not its prose, so a title that merely
+# mentions "account takeover" cannot fail a mission.
+FAIL_MODULES = {
+    "takeover": "possible subdomain takeover",
+    "web_domains": "referenced domain is unregistered (takeover)",
+    "ai_surface": "exposed AI/ML service",
+}
+# Exact phrases for findings whose module is not one of the above.
+FAIL_PHRASES = (
+    ("subdomain takeover", "possible subdomain takeover"),
     ("exposed origin", "origin reachable behind CDN/WAF"),
     ("unauthenticated ai", "unauthenticated AI/ML service"),
-    ("unauth ai", "unauthenticated AI/ML service"),
 )
 
 
@@ -89,14 +97,19 @@ def decide(findings: Iterable[dict], inventory_hosts: int, web_endpoints: int,
         if (f.get("status") or "new") in MUTED:
             continue
         title = f.get("title", "")
-        hay = " ".join([title, f.get("module", ""),
-                        " ".join(f.get("tags") or [])]).lower()
+        module = (f.get("module") or "").lower()
+        low_title = title.lower()
         triage = f.get("triage", "NOTE")
         flagged = False
-        for kw, why in FAIL_KEYWORDS:
-            if kw in hay:
-                fail("%s: %s" % (why, title))
-                flagged = True
+        if module in FAIL_MODULES:
+            fail("%s: %s" % (FAIL_MODULES[module], title))
+            flagged = True
+        else:
+            for phrase, why in FAIL_PHRASES:
+                if phrase in low_title:
+                    fail("%s: %s" % (why, title))
+                    flagged = True
+                    break
         if triage in ("CHASE", "LOOK"):
             fail("%s finding (%s, %s): %s" % (
                 triage, f.get("severity", "?"), f.get("confidence", "?"), title))
@@ -539,7 +552,7 @@ def mission(url: str, out: Path, codename: str = "", profile: str = "quick",
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="assay.mission", description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(prog="assay mission", description=__doc__.split("\n")[0])
     ap.add_argument("url")
     ap.add_argument("--out", default="./assay-out")
     ap.add_argument("-n", "--name", default="")
