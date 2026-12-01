@@ -1,4 +1,4 @@
-from assay.cli import main
+from assay.entry import main
 
 if __name__ == "__main__":
     raise SystemExit(main())
