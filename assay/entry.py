@@ -15,5 +15,9 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "mission":
         from assay import mission
         return mission.main(args[1:])
+    # The mission switch: `assay scan --mission ...` is `assay mission ...`.
+    if args and args[0] == "scan" and "--mission" in args[1:]:
+        from assay import mission
+        return mission.main([a for a in args[1:] if a != "--mission"])
     from assay.cli import main as cli_main
     return cli_main()

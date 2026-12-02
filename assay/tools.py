@@ -20,6 +20,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 from collections.abc import Callable, Iterator, Sequence
 
 from assay import credmask, env
@@ -1831,11 +1832,95 @@ def katana_timeout(candidates: Sequence[str], depth: int, tune: dict) -> float:
     return min(KATANA_TIMEOUT_CAP, KATANA_BASE_TIMEOUT + worst_case)
 
 
+def katana_scope_regex(hosts: Sequence[str]) -> str | None:
+    """A katana -cs regex that only matches URLs on exactly these hosts.
+
+    -fs fqdn alone was not enough: katana's field scope is applied to the
+    links it extracts, but known-file entries (robots.txt, sitemap.xml) and
+    JavaScript-parsed endpoints reached other hosts anyway. -cs is checked
+    against every URL before it is queued, so anchoring it to the exact
+    host (any port, http or https) is the hard limit.
+    """
+    names = sorted({(h or "").strip().lower().rstrip(".") for h in hosts} - {""})
+    if not names:
+        return None
+    alt = "|".join(re.escape("[%s]" % h if ":" in h else h) for h in names)
+    return r"(?i)^https?://(?:%s)(?::\d+)?(?:/|\?|$)" % alt
+
+
+def _origin_of(url: str) -> tuple[str, str, int] | None:
+    """(scheme, host, port) with the default port filled in."""
+    try:
+        parts = urlsplit(url if "://" in url else "http://" + url)
+        host = (parts.hostname or "").lower().rstrip(".")
+        if parts.scheme not in ("http", "https") or not host:
+            return None
+        return parts.scheme, host, parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return None
+
+
+def katana_origin_regex(urls: Sequence[str]) -> str | None:
+    """A katana -cs regex for exactly these origins: scheme, host AND port.
+
+    The host-only form still let katana follow absolute links to the same
+    host on other ports (reproduced against a lab: :8081 and :8443 pages
+    were fetched from a crawl started on :8080)."""
+    alts = []
+    for o in dict.fromkeys(filter(None, (_origin_of(u) for u in urls))):
+        scheme, host, port = o
+        h = re.escape("[%s]" % host if ":" in host else host)
+        default = port == (443 if scheme == "https" else 80)
+        alts.append("%s://%s%s" % (scheme, h, "(?::%d)?" % port if default else ":%d" % port))
+    if not alts:
+        return None
+    # No "#" and no character class: katana's -mr flag parser cuts a value
+    # at "#" (reproduced: "(?:[/?#]|$)" matched nothing at all).
+    return r"(?i)^(?:%s)(?:/|\?|$)" % "|".join(alts)
+
+
+def url_in_origins(url: str, urls: Sequence[str]) -> bool:
+    o = _origin_of(url)
+    return o is not None and o in {_origin_of(u) for u in urls}
+
+
+def _host_of(url: str) -> str:
+    """Hostname of a URL or a bare host[:port] (katana -list takes both)."""
+    try:
+        parts = urlsplit(url if "://" in url else "//" + url)
+        return (parts.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
+def url_in_hosts(url: str, hosts: Sequence[str]) -> bool:
+    host = _host_of(url)
+    return bool(host) and host in {(h or "").lower().rstrip(".") for h in hosts}
+
+
 def katana_crawl(urls: list[str], depth: int, tune: dict, max_urls: int,
                  timeout: float | None = None,
                  headers: dict[str, str] | None = None,
-                 avoid: str | None = None) -> list[dict]:
-    """`avoid` is a regex of URLs the crawler must never follow (-cos)."""
+                 avoid: str | None = None,
+                 scope_hosts: Sequence[str] | None = None,
+                 allow_host=None, same_origin: bool = False) -> list[dict]:
+    """`avoid` is a regex of URLs the crawler must never follow (-cos).
+
+    The crawl is held to `scope_hosts` (default: the start URLs' own hosts)
+    with -fs fqdn, a -cs regex and a filter on what comes back. `allow_host`
+    is an optional extra predicate (the engagement's Scope.allows): a start
+    URL whose host it rejects is never handed to katana.
+    """
+    if allow_host is not None:
+        urls = [u for u in urls if allow_host(_host_of(u))]
+    if scope_hosts is None:
+        scope_hosts = [_host_of(u) for u in urls]
+    if allow_host is not None:
+        scope_hosts = [h for h in scope_hosts if allow_host(h)]
+    scope_rx = (katana_origin_regex(urls) if same_origin
+                else katana_scope_regex(scope_hosts))
+    if not urls or scope_rx is None:
+        return []
     # Flat 600s was the same bug already fixed for nmap, naabu and httpx
     # today: a crawl of 359 endpoints hit it and cut short at 317 URLs.
     # katana_timeout scales with candidates and depth instead.
@@ -1871,6 +1956,14 @@ def katana_crawl(urls: list[str], depth: int, tune: dict, max_urls: int,
         # scope file excludes or never listed. Every start URL is already in
         # scope, so its exact host is the widest crawl that provably is too.
         "-fs", "fqdn",
+        "-cs", scope_rx,
+        # -cs stops the requests; -mr stops katana also printing the
+        # off-scope links it saw but never fetched.
+        "-mr", scope_rx,
+        # Hard stops so one large site cannot turn a crawl into an
+        # open-ended spider: wall-clock per run, and nothing huge downloaded.
+        "-ct", "%ds" % int(max(60, timeout)),
+        "-mrs", str(4 * 1024 * 1024),
         "-ef", "png,jpg,jpeg,gif,svg,woff,woff2,ttf,eot,ico,mp4,pdf",
     ] + header_args("katana", headers) + proxy_args("katana")
     if avoid:
@@ -1878,6 +1971,11 @@ def katana_crawl(urls: list[str], depth: int, tune: dict, max_urls: int,
     out: list[dict] = []
     with _target_list_file(urls) as path:
         for obj in stream_json(cmd + ["-list", path], timeout=timeout):
+            u = (obj.get("request") or {}).get("endpoint") or obj.get("endpoint") or ""
+            if not url_in_hosts(u, scope_hosts):
+                continue
+            if same_origin and not url_in_origins(u, urls):
+                continue
             out.append(obj)
             if len(out) >= max_urls:
                 break
