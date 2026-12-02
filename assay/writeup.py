@@ -1,4 +1,4 @@
-"""Mission-style write-up for an SRT mission: numbered steps, numbered
+"""Mission-style write-up: numbered steps, numbered
 screenshots, tool list, and a PASS/FAIL conclusion.
 
 mission.py imports this module, so mission helpers are imported lazily
@@ -357,7 +357,7 @@ def _conclusion_lines(verdict) -> tuple[list[str], list[str]]:
 
 def _build_md(ctx: dict) -> str:
     steps, verdict = ctx["steps"], ctx["verdict"]
-    a = ["# SRT Mission Write-up — %s" % ctx["codename"], "",
+    a = ["# Mission Write-up — %s" % ctx["codename"], "",
          "| | |", "|---|---|",
          "| Target | %s |" % ctx["target"],
          "| IPs | %s |" % (", ".join(ctx["ips"]) or "n/a"),
@@ -419,9 +419,9 @@ def _build_html(ctx: dict) -> str:
     cls = "pass" if verdict.result == "PASS" else "fail"
     h = ["<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
          "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-         "<title>SRT Mission Write-up — %s</title><style>%s</style></head><body>"
+         "<title>Mission Write-up — %s</title><style>%s</style></head><body>"
          % (e(ctx["codename"]), _HTML_CSS),
-         "<h1>SRT Mission Write-up — %s</h1>" % e(ctx["codename"]),
+         "<h1>Mission Write-up — %s</h1>" % e(ctx["codename"]),
          "<table><tr><th>Target</th><td>%s</td></tr><tr><th>IPs</th><td>%s</td></tr>"
          "<tr><th>Date / time</th><td>%s</td></tr><tr><th>Result</th>"
          "<td class=\"%s\"><strong>%s</strong></td></tr></table>"
