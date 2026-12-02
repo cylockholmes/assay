@@ -204,53 +204,100 @@ CREATE TABLE tool_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, st
 class FullMissionTests(unittest.TestCase):
     """mission() end to end on a recorded scan, with the network stubbed."""
 
-    def run_mission(self, findings=(), assoc=None):
+    def run_mission(self, findings=(), assoc=None, reachable=True, empty_inventory=False,
+                    target="app.example.com"):
         d = tempfile.mkdtemp()
         out = Path(d)
         (out / "lab").mkdir()
         make_db(out / "lab" / "assay.db", findings)
+        if empty_inventory:
+            # What a Burp-scope URL target used to leave behind: findings
+            # but no hosts and no web rows.
+            c = sqlite3.connect(str(out / "lab" / "assay.db"))
+            c.executescript("DELETE FROM hosts; DELETE FROM web;")
+            c.commit()
+            c.close()
         assoc = assoc or {}
+        seen = {}
 
-        def fake_shot(url, dest, resolve_to=None, timeout=45):
+        def fake_shot(url, dest, resolve_to=None, timeout=45, height=768):
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(b"\x89PNG\r\n\x1a\nfake")
             return True
+
+        def fake_reach(origins, sc):
+            rows = [{"origin": o, "host": "app.example.com", "ip": "192.0.2.10",
+                     "status": 200 if reachable else 0, "reachable": reachable}
+                    for o in origins if o.startswith("https")]
+            return rows, [("curl -skI %s" % r["origin"], "HTTP/2 200") for r in rows]
+
+        def fake_scan(args):
+            seen["scan_args"] = args
+            return ""
 
         probes = [{"domain": n[0], "scheme": "https", "port": 443, "status": 200,
                    "title": "Other", "ip": "192.0.2.10"} for n in assoc.values()]
         with mock.patch.object(mission, "chrome_bin", lambda: "/usr/bin/chromium"), \
                 mock.patch.object(mission, "screenshot", fake_shot), \
+                mock.patch.object(mission, "check_reachable", fake_reach), \
+                mock.patch.object(mission, "run_scan", fake_scan), \
                 mock.patch.object(mission, "katana_spider",
                                   lambda o, timeout=180, ctx=None: [
                                       {"url": o + "a", "status": 200, "source": "katana", "depth": 1}]), \
-                mock.patch.object(mission, "discover_associated",
-                                  lambda ip, own, ports: (assoc, ["reverse DNS (PTR) of %s -> none" % ip])), \
+                mock.patch.object(mission, "port_sweep",
+                                  lambda ip, ports: ([443], ("nmap -p 443 %s" % ip, "443/tcp open"))), \
+                mock.patch.object(mission, "cert_names", lambda ip, p: [n for v in assoc.values() for n in v]), \
                 mock.patch.object(mission, "probe_associated", lambda ip, dom, ports: probes), \
+                mock.patch.object(mission, "host_header_probe",
+                                  lambda ip, d, p, s: ("curl --resolve %s" % d, "HTTP/1.1 200")), \
                 mock.patch.object(mission, "enum_subdomains",
-                                  lambda apex, extra=(): ["app.example.com", "dev.example.com"]), \
-                mock.patch.object(mission, "resolve", lambda n: ""), \
+                                  lambda apex, extra=(), subfinder=True: ["app.example.com", "dev.example.com"]), \
+                mock.patch.object(mission.socket, "gethostbyaddr", side_effect=OSError), \
                 mock.patch.object(tools, "have", lambda n: n == "katana"):
-            v = mission.mission(["app.example.com", "--no-prompt", "--out", str(out), "-n", "lab"],
-                                out, "lab", screens=True, skip_scan=True)
+            v = mission.mission([target, "--no-prompt", "--out", str(out), "-n", "lab"],
+                                out, "lab", screens=True, skip_scan=False)
+        self.scan_args = seen.get("scan_args")
         return v, out / "lab", out / "mission-lab.zip"
 
-    def test_pass_writeup_has_numbered_steps_tools_and_screens(self):
+    def test_flow_order_and_template(self):
         v, folder, z = self.run_mission(assoc={"other-brand.test": ["other-brand.test"]})
-        self.assertTrue(v.passed)
+        self.assertTrue(v.passed, v.reasons)
         md = (folder / "mission-writeup.md").read_text()
-        for want in ("Step 1", "Step 2", "Step 6", "Screenshot 1", "Tools used", "katana",
-                     "other-brand.test", "PASS"):
+        for want in ("Testing Methodology", "Assets tested:", "Tools used:", "Steps:",
+                     "Conclusion", "Result: no vulnerabilities were discovered",
+                     "Testing conducted:", "Screenshot 1", "katana", "other-brand.test"):
             self.assertIn(want, md)
+        # Spider, then the scanner, then the other-domain check.
+        self.assertLess(md.index("Spidered the target"), md.index("Ran the vulnerability scanner"))
+        self.assertLess(md.index("Ran the vulnerability scanner"), md.index("other base domains"))
+        # The scan was seeded with the spider's URLs.
+        self.assertIn("--seed", self.scan_args)
+        har = json.loads(Path(self.scan_args[self.scan_args.index("--seed") + 1]).name and
+                         (folder / "spider-seed.har").read_text())
+        self.assertEqual(har["log"]["entries"][0]["request"]["url"], "https://app.example.com/a")
         shots = sorted(p.name for p in (folder / "screens").glob("*.png"))
         self.assertTrue(shots[0].startswith("01-"))
-        self.assertTrue(any("other-brand" in s for s in shots))
+        self.assertTrue(any("other-base-domain" in s for s in shots))
         names = zipfile.ZipFile(z).namelist()
         for want in ("mission-writeup.html", "spider-report.txt", "scanner-report.txt",
                      "subdomains.txt", "conclusion.md"):
             self.assertIn(want, names)
-        # Step 2 (spider) precedes Step 3 (vulnerability scanner).
-        self.assertLess(md.index("Step 2: Spider the target"),
-                        md.index("Step 3: Run the vulnerability scanner"))
+
+    def test_every_capture_shows_the_command(self):
+        _, folder, _ = self.run_mission(assoc={"other-brand.test": ["other-brand.test"]})
+        pages = list((folder / "evidence").glob("*.html"))
+        self.assertTrue(pages)
+        for p in pages:
+            self.assertIn('class="cmd">$ ', p.read_text(), p.name)
+
+    def test_reachable_target_with_empty_inventory_is_not_a_scan_gap(self):
+        v, _, _ = self.run_mission(empty_inventory=True)
+        self.assertTrue(v.passed, v.reasons)
+
+    def test_unreachable_target_with_empty_inventory_is_a_gap(self):
+        v, _, _ = self.run_mission(empty_inventory=True, reachable=False)
+        self.assertFalse(v.passed)
+        self.assertTrue(any("no hosts or web endpoints" in r for r in v.reasons))
 
     def test_fail_goes_to_vuln_queue(self):
         f = ("f1", "SQL injection in id", "https://app.example.com/?id=1", "CHASE", "new", "high",
@@ -258,8 +305,51 @@ class FullMissionTests(unittest.TestCase):
         v, folder, _ = self.run_mission(findings=[f])
         self.assertFalse(v.passed)
         self.assertIn("SQL injection", (folder / "vuln-queue.md").read_text())
-        self.assertIn("FAIL", (folder / "mission-writeup.md").read_text())
+        md = (folder / "mission-writeup.md").read_text()
+        self.assertIn("Result: the asset is vulnerable", md)
+
+    def test_counts_match_the_report(self):
+        """One source of truth: the scanner report and the write-up count the
+        same findings the scan's own report does."""
+        from assay.store import Store
+        fs = [("f%d" % i, "Finding %d" % i, "https://app.example.com/", t, st, "low", "firm",
+               "web_headers", "", "[]", "[]", "[]", 1.0)
+              for i, (t, st) in enumerate([("NOTE", "new"), ("LOOK", "false-positive"),
+                                           ("NOTE", "new")])]
+        _, folder, _ = self.run_mission(findings=fs)
+        st = Store(str(folder / "assay.db"))
+        try:
+            report_total = st.counts()["total"]
+        finally:
+            st.close()
+        rep = json.loads((folder / "scanner-report.json").read_text())
+        n = rep["count"] if "count" in rep else len(rep.get("findings", rep))
+        self.assertEqual(n, report_total)
+        self.assertIn("%d findings recorded" % report_total,
+                      (folder / "mission-writeup.md").read_text())
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InventoryPersistTests(unittest.TestCase):
+    def test_url_targets_reach_the_store(self):
+        """A Burp-scope prefix becomes a URL target that skips the port scan;
+        its host and web endpoint must still be written to assay.db."""
+        from types import SimpleNamespace
+
+        from assay.engine import Engine
+        from assay.models import Target, WebTarget
+        saved = {"hosts": [], "web": []}
+        store = SimpleNamespace(
+            save_host=lambda h, ip, data: saved["hosts"].append((h, ip)),
+            save_web_target=lambda w: saved["web"].append(w.url))
+        t = Target(raw="http://app.example.com:8080/", host="app.example.com", kind="url")
+        t.ip = "192.0.2.10"
+        w = WebTarget(url="http://app.example.com:8080/", host="app.example.com", port=8080,
+                      scheme="http")
+        eng = SimpleNamespace(store=store, ctx=SimpleNamespace(targets=[t], web=[w]))
+        Engine._persist_inventory(eng)
+        self.assertEqual(saved["hosts"], [("app.example.com", "192.0.2.10")])
+        self.assertEqual(saved["web"], ["http://app.example.com:8080/"])

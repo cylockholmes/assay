@@ -100,65 +100,81 @@ def test_scanner_report(tmp_path):
     assert "Triage" in txt and "A" in txt and "[muted]" in txt
 
 
-def _write(tmp_path, v, landing=False, atts=None):
+def _write(tmp_path, v, landing=False, atts=None, summary="Crawled and scanned."):
     st = steps_for(tmp_path, landing)
     writeup.number_screens(tmp_path, st)
     return writeup.write_writeup(
-        tmp_path, codename="OWL", target="https://a.example/", ips=["1.2.3.4"],
-        verdict=v, steps=st, tools_used={"katana": "katana v1", "nuclei": ""},
+        tmp_path, codename="OWL", assets=["a.example"], verdict=v, steps=st,
+        tools_used=[("katana", "v1.8.0"), ("nuclei", "")], summary=summary,
         attachments=atts or ["spider.txt", "scanner-report.txt"],
         started="2026-01-01 10:00")
 
 
-def test_pass_conclusion(tmp_path, fake_shot):
-    md, ht = _write(tmp_path, verdict())
+def test_template_labels_and_order(tmp_path, fake_shot):
+    md, _ = _write(tmp_path, verdict())
     t = md.read_text()
-    assert "# Mission Write-up — OWL" in t
-    assert "**PASS**" in t
-    assert "No site or result in this mission is a possible finding or liability" in t
-    assert "Vuln queue" not in t.split("## Conclusion")[1].split("## Attachments")[0]
-    assert "Step 1: Spider the target" in t and "Screenshot 1:" in t
+    assert t.startswith("# Mission write-up — OWL")
+    labels = ["## Testing Methodology", "Assets tested:", "Tools used:", "Steps:",
+              "## Conclusion", "Result: no vulnerabilities were discovered",
+              "Testing conducted:", "Crawled and scanned."]
+    pos = [t.index(x) for x in labels]
+    assert pos == sorted(pos)
+    assert "1. a.example" in t
+    assert "1. katana v1.8.0" in t and "2. nuclei\n" in t
+    assert "Mission result: PASS" in t
+    assert "Concerns:" not in t and "Vuln queue" not in t
+    assert "Mission requirements" not in t
 
 
-def test_fail_conclusion(tmp_path, fake_shot):
-    v = verdict("FAIL", ["1 CHASE finding"], [F("SQLi")])
+def test_steps_reference_numbered_screenshots(tmp_path, fake_shot):
+    md, _ = _write(tmp_path, verdict(), landing=True)
+    t = md.read_text()
+    assert "1. Spider the target: ok (Screenshot 1: Spider output)" in t
+    assert ("3. Research associated base domains: ok (Screenshot 3: Port probe; "
+            "Screenshot 4: Landing page of https://other.example/)") in t
+    assert "4. Subdomain enumeration: none (no screenshot)" in t
+    assert "screens/01-spider-output.png" in t
+
+
+def test_vulnerable_result_and_fail_concerns(tmp_path, fake_shot):
+    v = verdict("FAIL", ["1 CHASE finding", "second"], [F("SQLi")])
     md, ht = _write(tmp_path, v)
     t = md.read_text()
-    assert "**FAIL**" in t and "Reasons for failure" in t and "1 CHASE finding" in t
-    assert "Submitted to the Vuln queue" in t and "vuln-queue.md" in t
+    assert "Result: the asset is vulnerable" in t
+    assert "Mission result: FAIL" in t
+    assert "Concerns:\n1. 1 CHASE finding\n2. second" in t
+    assert "Findings submitted to the Vuln queue: see vuln-queue.md" in t
+    assert "Result: the asset is vulnerable" in ht.read_text()
 
 
-def test_html_relative_screens(tmp_path, fake_shot):
-    _, ht = _write(tmp_path, verdict(), landing=True)
+def test_fail_without_findings_is_not_vulnerable(tmp_path, fake_shot):
+    md, _ = _write(tmp_path, verdict("FAIL", ["concern"]))
+    t = md.read_text()
+    assert "Result: no vulnerabilities were discovered" in t
+    assert "Mission result: FAIL" in t and "1. concern" in t
+    assert "Vuln queue" not in t
+
+
+def test_html_relative_screens_and_escaping(tmp_path, fake_shot):
+    _, ht = _write(tmp_path, verdict(), landing=True, summary="<script>x</script>")
     h = ht.read_text()
     assert 'src="screens/01-spider-output.png"' in h
     assert str(tmp_path) not in h
     assert "Screenshot 4: Landing page of https://other.example/" in h
+    assert "<h2>Testing Methodology</h2>" in h and "Assets tested:" in h
+    assert "<script>x</script>" not in h and "&lt;script&gt;" in h
 
 
-def test_requirements_no_other_base_domains(tmp_path, fake_shot):
-    md, _ = _write(tmp_path, verdict())
-    t = md.read_text()
-    assert "no other base domains found" in t.lower()
-    assert "no landing page screenshots required" in t
-
-
-def test_requirements_with_landing_and_subdomains(tmp_path, fake_shot):
-    md, _ = _write(tmp_path, verdict(), landing=True,
-                   atts=["spider.txt", "scanner-report.txt", "subdomains.txt"])
-    t = md.read_text()
-    assert "landing pages: Screenshot 4" in t
-    assert "list attached: subdomains.txt" in t
-
-
-def test_uncaptured_reported(tmp_path, fake_shot):
+def test_uncaptured_shots_not_referenced(tmp_path, fake_shot):
     st = [Step("Spider the target", "p", ["katana"], [], "ok",
                shots=[Shot("Gone", None)])]
     writeup.number_screens(tmp_path, st)
     md, _ = writeup.write_writeup(
-        tmp_path, codename="X", target="t", ips=[], verdict=verdict(), steps=st,
-        tools_used={}, attachments=[])
-    assert "not captured" in md.read_text()
+        tmp_path, codename="X", assets=["t"], verdict=verdict(), steps=st,
+        tools_used=[], summary="s", attachments=[])
+    t = md.read_text()
+    assert "1. Spider the target: ok (no screenshot)" in t
+
 
 
 def test_tool_version_never_raises(monkeypatch):
@@ -168,7 +184,7 @@ def test_tool_version_never_raises(monkeypatch):
         raise RuntimeError("x")
     monkeypatch.setattr(tools, "run", boom)
     assert writeup.tool_version("katana") == ""
-    assert writeup.tool_version("assay").startswith("assay ")
+    assert writeup.tool_version("assay").startswith("v")
 
 
 def test_tool_version_parses(monkeypatch):

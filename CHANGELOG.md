@@ -24,17 +24,18 @@ Add notes under **Unreleased** as you work, then run
   scheme), `dev/release.py` (`bump`, `check`, `notes`), this changelog, a
   CI check that fails a pull request which does not raise the version, and a
   workflow that tags each new version on `main`.
-- Mission write-ups name the exact assay build (`assay 1.1 (abc1234)`), like
+- Mission write-ups name the exact assay build (`v1.1 (abc1234)`), like
   `--version`, the report footer and the journal already did.
 
 ## [1.0] - 2026-12-02
 
-Everything up to and including pull request #15 shipped as 1.0.0, before
+Everything up to and including pull request #16 shipped as 1.0.0, before
 versions were bumped per revision. Highlights:
 
 - Mission mode (`assay mission`): takes the same arguments as `assay scan`,
   runs the scan in the terminal, holds katana to the target and writes a
-  numbered mission write-up in neutral wording (#11, #12, #13, #15).
+  numbered mission write-up in neutral wording; mission mode as its own
+  flow (#11, #12, #13, #15, #16).
 - Kali fixes: scope never widens, loopback is never in scope, smoother
   install (#10); redirects and crawls kept in scope, bare client name
   redacted, Go tools pinned (#9).

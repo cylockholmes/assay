@@ -578,24 +578,33 @@ assay modules           list detection modules
 ### Mission mode
 
 `assay scan <targets> --mission` (or `assay mission <targets>`) takes every
-`assay scan` argument and, after the scan, writes `mission-writeup.html/.md`
-into the engagement folder plus `mission-<codename>.zip`:
+`assay scan` argument (hosts, URLs, a target file, a Burp scope export) and
+runs its own flow, in this order:
 
-1. Live web origins and services on the target
-2. Spider (katana pinned to each origin's scheme, host and port; native
+1. Reachability - each in-scope origin is checked (`curl -skI`)
+2. Spider - katana pinned to each origin's scheme, host and port (native
    fallback) - `spider-report.txt/.json`
-3. Vulnerability scanner - `scanner-report.txt/.json` and `report.html`
-4. Other base domains on the target IP(s), any port (PTR, TLS names,
-   Host-header probes to the in-scope IP) - `associated-domains.json`
+3. Vulnerability scan - `assay scan` seeded with the spider's URLs -
+   `scanner-report.txt/.json` and `report.html`
+4. Other base domains on the target IP, on any open web port (port sweep,
+   reverse DNS, TLS certificate names, `curl --resolve` Host-header
+   requests) - `associated-domains.json`
 5. Landing-page screenshots of the target and every other base domain
 6. Subdomain enumeration (subfinder, crt.sh) - `subdomains.txt` when found
 
-Every step lists its tools and exact commands, and every screenshot is
-numbered (`screens/01-...png`). The mission passes unless a possible finding
-or liability is returned; full findings go to `vuln-queue.md` for the Vuln
-queue, and a broken vulnerability scanner (e.g. nuclei with no templates)
-fails the mission rather than reading as clean. Screenshots cannot resolve
-third-party hosts, so a landing page never pulls in off-scope requests.
+The write-up (`mission-writeup.html/.md`, also in `mission-<codename>.zip`)
+follows the standard mission template: Testing Methodology (assets tested,
+tools used, numbered steps that reference numbered screenshots) and a
+Conclusion (result plus a summary of testing conducted). Every screenshot is a
+capture of the command that was run and its output; landing pages show the
+browser command above the page. Findings and counts are read from the same
+`assay.db` the report is built from.
+
+The mission passes unless a possible finding or liability is returned; full
+findings go to `vuln-queue.md`, and a broken vulnerability scanner (e.g.
+nuclei with no templates) fails the mission rather than reading as clean.
+Screenshots cannot resolve third-party hosts, so a landing page never pulls in
+off-scope requests.
 
 ## Coverage
 
