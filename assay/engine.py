@@ -172,6 +172,7 @@ class Engine:
                     self._stage_nmapview(),
                 ))
             self._run_stage("probe", self._stage_probe)
+            self._persist_inventory()
             if self.cfg.module_enabled("crawl"):
                 self._run_stage("urls", self._stage_urls)
             # Content discovery runs after the other URL sources so it can add to
@@ -1156,6 +1157,22 @@ class Engine:
                          % type(exc).__name__)
             return 0
         return added
+
+    def _persist_inventory(self) -> None:
+        """Write every host and web endpoint this run holds to the store.
+
+        URL targets (a Burp scope prefix, a pasted URL) skip the port scan
+        and are seeded straight into ctx.web, so neither the hosts nor the
+        web table ever saw them: the live view said "1 hosts / 1 web
+        endpoints" while assay.db - what the report, `assay diff` and
+        mission mode read - said nothing was reached at all.
+        """
+        for t in self.ctx.targets:
+            if t.ip or t.ports:
+                self.store.save_host(t.host, t.ip or "", {
+                    "ports": [p.__dict__ for p in t.ports]})
+        for w in self.ctx.web:
+            self.store.save_web_target(w)
 
     def _filter_gateway(self) -> None:
         """Drop endpoints that are only a transparent proxy answering.

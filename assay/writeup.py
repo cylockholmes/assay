@@ -1,5 +1,5 @@
-"""Mission-style write-up: numbered steps, numbered
-screenshots, tool list, and a PASS/FAIL conclusion.
+"""Mission write-up: Testing Methodology / Conclusion template plus a
+screenshot and attachment appendix.
 
 mission.py imports this module, so mission helpers are imported lazily
 inside functions to avoid a circular import.
@@ -47,7 +47,7 @@ def tool_version(name: str) -> str:
     try:
         if name == "assay":
             from assay import __version__
-            return "assay %s" % __version__
+            return "v%s" % __version__
         from assay import tools
         if name in ("chromium", "chrome", "chromium-browser", "google-chrome"):
             from assay import mission
@@ -82,7 +82,7 @@ _TERM_CSS = (
     "Menlo,Consolas,monospace;margin:0;padding:24px}"
     ".cap{color:#8b949e;font-size:13px;margin-bottom:12px}"
     ".cmd{color:#7ee787;margin-bottom:8px;white-space:pre-wrap;word-break:break-all}"
-    "pre{margin:0;white-space:pre-wrap;word-break:break-all}"
+    "pre{margin:0 0 16px;white-space:pre-wrap;word-break:break-all}"
 )
 
 
@@ -94,25 +94,41 @@ def _clip(output: str, limit: int = MAX_OUTPUT_LINES) -> str:
     return "\n".join(lines)
 
 
-def evidence_shot(folder: Path, caption: str, command: str, output: str,
-                  name: str) -> Shot:
+def evidence_shot(folder: Path, caption: str, command, output: str = "",
+                  name: str = "evidence", image: Path | None = None) -> Shot:
+    """A terminal-style capture: each command as run, then its output.
+
+    `command` is one command string (with `output`), or a list of
+    (command, output) pairs rendered one after another like a shell
+    session. `image` (a landing-page PNG) is shown under the command that
+    produced it, so the screenshot carries the command and the result."""
     from assay import mission
+    blocks = list(command) if isinstance(command, (list, tuple)) else [(command, output)]
     ev = folder / "evidence"
     ev.mkdir(parents=True, exist_ok=True)
-    body = _clip(output)
+    budget = MAX_OUTPUT_LINES
+    parts = []
+    for cmd, out in blocks:
+        body = _clip(out or "", max(8, budget // max(1, len(blocks))))
+        parts.append("<div class=\"cmd\">$ %s</div><pre>%s</pre>"
+                     % (html.escape(cmd), html.escape(body)))
+    if image is not None and Path(image).exists():
+        parts.append("<img src=\"%s\" style=\"max-width:100%%;border:1px solid #30363d;"
+                     "margin-top:8px\">" % html.escape(Path(image).resolve().as_uri()))
     page = ev / ("%s.html" % name)
     page.write_text(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>%s</title>"
-        "<style>%s</style></head><body><div class=\"cap\">%s</div>"
-        "<div class=\"cmd\">$ %s</div><pre>%s</pre></body></html>\n"
-        % (html.escape(caption), _TERM_CSS, html.escape(caption),
-           html.escape(command), html.escape(body)),
+        "<style>%s</style></head><body><div class=\"cap\">%s</div>%s</body></html>\n"
+        % (html.escape(caption), _TERM_CSS, html.escape(caption), "".join(parts)),
         encoding="utf-8")
     (ev / ("%s.txt" % name)).write_text(
-        "$ %s\n%s\n" % (command, output or ""), encoding="utf-8")
+        "".join("$ %s\n%s\n" % (c, o or "") for c, o in blocks), encoding="utf-8")
     dest = folder / "screens" / ("%s.png" % name)
     ok = False
     try:
+        ok = mission.screenshot("file://" + str(page.resolve()), dest,
+                                height=1100 if image is not None else 900)
+    except TypeError:
         ok = mission.screenshot("file://" + str(page.resolve()), dest)
     except Exception:  # noqa: BLE001
         ok = False
@@ -251,270 +267,134 @@ def write_scanner_report(folder: Path, findings: list[dict],
 _RESULT_FILE = "vuln-queue.md"
 
 
-def _classify(step: Step) -> str:
-    text = (step.title + " " + " ".join(step.tools)).lower()
-    if "subdomain" in text:
-        return "subdomains"
-    if any(w in text for w in ("spider", "crawl", "katana")):
-        return "spider"
-    if any(w in text for w in ("vulnerab", "scanner", "nuclei")):
-        return "scanner"
-    if any(w in text for w in ("base domain", "associated", "other port", "other domain")):
-        return "research"
-    return ""
+def _tool_label(tool: tuple[str, str]) -> str:
+    name, ver = tool
+    return ("%s %s" % (name, ver)).strip() if ver else str(name)
 
 
-def _stepnums(steps: list[Step], kind: str) -> list[int]:
-    return [i for i, s in enumerate(steps, 1) if _classify(s) == kind]
+def _step_text(step: Step) -> str:
+    refs = ["Screenshot %d: %s" % (sh.number, sh.caption)
+            for sh in step.shots if sh.number > 0]
+    head = ": ".join(p for p in (step.title, step.result) if p)
+    return "%s (%s)" % (head, "; ".join(refs) if refs else "no screenshot")
 
 
-def _fmt_steps(nums: list[int]) -> str:
-    return ", ".join("Step %d" % n for n in nums)
+def _ctx(codename, assets, verdict, steps, tools_used, summary, attachments,
+         notes, started, finished) -> dict:
+    when = started if not finished else "%s – %s" % (started or "?", finished)
+    vulnerable = bool(verdict.full_findings)
+    result = ("the asset is vulnerable" if vulnerable
+              else "no vulnerabilities were discovered")
+    mission_result = "PASS" if verdict.result == "PASS" else verdict.result
+    return {
+        "codename": codename, "when": when, "assets": [str(a) for a in assets],
+        "tools": [_tool_label(t) for t in tools_used],
+        "steps": [_step_text(s) for s in steps],
+        "result": result, "summary": summary, "mission_result": mission_result,
+        "failed": verdict.result == "FAIL", "reasons": list(verdict.reasons),
+        "queued": vulnerable, "attachments": list(attachments), "notes": list(notes),
+        "shots": [sh for s in steps for sh in s.shots if sh.number > 0 and sh.final],
+    }
 
 
-def _requirements(steps: list[Step], attachments: list[str]) -> list[tuple[str, bool, str]]:
-    """(requirement, done, detail) for each spec bullet."""
-    def att(word: str) -> list[str]:
-        return [a for a in attachments if word in a.lower()]
-
-    out = []
-    sp, sc = _stepnums(steps, "spider"), _stepnums(steps, "scanner")
-    files = att("spider") + att("scanner")
-    done = bool(sp and sc)
-    detail = ("%s (spider), %s (scanner); attached: %s"
-              % (_fmt_steps(sp), _fmt_steps(sc), ", ".join(files) or "none")
-              if done else "spider and/or scanner step missing")
-    out.append(("Spider the URL, then run a vulnerability scanner; attach both reports",
-                done, detail))
-
-    rs = _stepnums(steps, "research")
-    landing = [(i, sh) for i, s in enumerate(steps, 1) for sh in s.shots
-               if sh.caption.lower().startswith("landing page")]
-    if not rs:
-        out.append(("Research other base domains on the IP (other ports), with testing "
-                    "screenshots", False, "research step missing"))
-    elif landing:
-        nums = ", ".join("Screenshot %d" % sh.number if sh.number else "uncaptured screenshot"
-                         for _, sh in landing)
-        out.append(("Research other base domains on the IP (other ports), with testing "
-                    "screenshots; screenshot each landing page", True,
-                    "%s; landing pages: %s" % (_fmt_steps(rs), nums)))
-    else:
-        out.append(("Research other base domains on the IP (other ports), with testing "
-                    "screenshots", True,
-                    "%s; no other base domains found - no landing page screenshots required"
-                    % _fmt_steps(rs)))
-
-    sd = _stepnums(steps, "subdomains")
-    lists = att("subdomain")
-    if not sd:
-        out.append(("Attempt subdomain enumeration; attach a list if any found",
-                    False, "subdomain step missing"))
-    elif lists:
-        out.append(("Attempt subdomain enumeration; attach a list if any found", True,
-                    "%s; list attached: %s" % (_fmt_steps(sd), ", ".join(lists))))
-    else:
-        out.append(("Attempt subdomain enumeration; attach a list if any found", True,
-                    "%s; none found - not applicable, no list to attach" % _fmt_steps(sd)))
-    return out
-
-
-def _conclusion_req(verdict) -> tuple[str, bool, str]:
-    if verdict.passed:
-        detail = "PASS - no possible finding or liability returned"
-    else:
-        detail = "FAIL - %d reason(s) in the conclusion" % len(verdict.reasons)
-        if verdict.full_findings:
-            detail += "; %d full finding(s) written to vuln-queue.md for the Vuln queue" % len(
-                verdict.full_findings)
-    return ("Conclude PASS unless a possible finding or liability is returned; full findings "
-            "go to the Vuln queue; concerns are explained and the mission fails", True, detail)
-
-
-def _fig(shot: Shot) -> tuple[str, str]:
-    if shot.number and shot.final:
-        return "Screenshot %d: %s" % (shot.number, shot.caption), "screens/" + shot.final.name
-    return "%s (not captured)" % shot.caption, ""
-
-
-def _conclusion_lines(verdict) -> tuple[list[str], list[str]]:
-    """(plain markdown lines, reasons) for the conclusion."""
-    if verdict.result == "PASS":
-        return (["**PASS.** No site or result in this mission is a possible finding "
-                 "or liability."], [])
-    lines = ["**FAIL.** Areas of concern are detailed below.", "",
-             "### Reasons for failure", ""]
-    lines += ["- %s" % r for r in verdict.reasons] or ["- (no reason recorded)"]
-    if verdict.full_findings:
-        lines += ["", "### Submitted to the Vuln queue", "",
-                  "Full findings are in [%s](%s):" % (_RESULT_FILE, _RESULT_FILE), ""]
-        for f in verdict.full_findings:
-            lines.append("- %s [%s / %s] - `%s`" % (
-                f.get("title", ""), f.get("severity", ""), f.get("confidence", ""),
-                f.get("target", "")))
-    return lines, list(verdict.reasons)
-
-
-def _build_md(ctx: dict) -> str:
-    steps, verdict = ctx["steps"], ctx["verdict"]
-    a = ["# Mission Write-up — %s" % ctx["codename"], "",
-         "| | |", "|---|---|",
-         "| Target | %s |" % ctx["target"],
-         "| IPs | %s |" % (", ".join(ctx["ips"]) or "n/a"),
-         "| Date / time | %s |" % ctx["when"],
-         "| Result | **%s** |" % verdict.result, "",
-         "## Mission requirements", ""]
-    for req, done, detail in ctx["reqs"]:
-        a.append("- [%s] %s — %s" % ("x" if done else " ", req, detail))
-    a += ["", "## Tools used", "", "| Tool | Version | Purpose |", "|---|---|---|"]
-    for name, ver, purpose in ctx["tools"]:
-        a.append("| %s | %s | %s |" % (name, ver or "unknown", purpose))
-    a += ["", "## Steps", ""]
-    for i, s in enumerate(steps, 1):
-        a += ["### Step %d: %s" % (i, s.title), "", "**Purpose:** %s" % s.purpose, ""]
-        if s.tools:
-            a += ["**Tools:** %s" % ", ".join(s.tools), ""]
-        if s.commands:
-            a += ["```", *s.commands, "```", ""]
-        a += ["**Result:** %s" % s.result, ""]
-        if s.artifacts:
-            a += ["**Attachments:**", "", *["- [%s](%s)" % (x, x) for x in s.artifacts], ""]
-        for sh in s.shots:
-            cap, rel = _fig(sh)
-            a += ["**%s**" % cap, ""]
-            if rel:
-                a += ["![%s](%s)" % (cap, rel), ""]
-    a += ["## Conclusion", "", *ctx["concl"], "", "## Attachments", ""]
-    a += ["- [%s](%s)" % (x, x) for x in ctx["attachments"]] or ["- (none)"]
-    a += ["", "## Screenshot index", "", "| # | Caption | File |", "|---|---|---|"]
-    for sh in ctx["shots"]:
-        if sh.number and sh.final:
-            a.append("| %d | %s | screens/%s |" % (sh.number, sh.caption, sh.final.name))
-        else:
-            a.append("| - | %s | not captured |" % sh.caption)
-    if ctx["notes"]:
-        a += ["", "## Notes", "", *["- %s" % n for n in ctx["notes"]]]
-    a += ["", "---", "", "_Authorized testing only: performed within the agreed scope "
-          "and rules of engagement._", ""]
+def _build_md(c: dict) -> str:
+    a = ["# Mission write-up — %s" % c["codename"], ""]
+    if c["when"]:
+        a += [c["when"], ""]
+    a += ["## Testing Methodology", "", "Assets tested:"]
+    a += ["%d. %s" % (i, x) for i, x in enumerate(c["assets"], 1)] or ["(none)"]
+    a += ["", "Tools used:"]
+    a += ["%d. %s" % (i, x) for i, x in enumerate(c["tools"], 1)] or ["(none)"]
+    a += ["", "Steps:"]
+    a += ["%d. %s" % (i, x) for i, x in enumerate(c["steps"], 1)] or ["(none)"]
+    a += ["", "## Conclusion", "", "Result: %s" % c["result"], "",
+          "Testing conducted:", c["summary"] or "(none)", "",
+          "Mission result: %s" % c["mission_result"]]
+    if c["failed"]:
+        a += ["", "Concerns:"]
+        a += ["%d. %s" % (i, r) for i, r in enumerate(c["reasons"], 1)] \
+            or ["1. (no reason recorded)"]
+    if c["queued"]:
+        a += ["", "Findings submitted to the Vuln queue: see %s" % _RESULT_FILE]
+    a += ["", "---", "", "## Screenshots", ""]
+    a += ["%d. Screenshot %d: %s — screens/%s" % (i, sh.number, sh.caption, sh.final.name)
+          for i, sh in enumerate(c["shots"], 1)] or ["(none)"]
+    a += [""]
+    for sh in c["shots"]:
+        a += ["**Screenshot %d: %s**" % (sh.number, sh.caption), "",
+              "![Screenshot %d](screens/%s)" % (sh.number, sh.final.name), ""]
+    a += ["## Attachments", ""]
+    a += ["- [%s](%s)" % (x, x) for x in c["attachments"]] or ["- (none)"]
+    if c["notes"]:
+        a += ["", "## Notes", "", *["- %s" % n for n in c["notes"]]]
+    a += [""]
     return "\n".join(a)
 
 
 _HTML_CSS = (
     "body{font:15px/1.5 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#1a1a1a;"
     "background:#fff;max-width:960px;margin:0 auto;padding:24px}"
-    "table{border-collapse:collapse;margin:12px 0;width:100%}"
-    "th,td{border:1px solid #ccc;padding:6px 10px;text-align:left;vertical-align:top}"
-    "th{background:#f3f3f3}pre{background:#f6f6f6;border:1px solid #ddd;padding:10px;"
-    "overflow-x:auto;white-space:pre-wrap}code{font-family:Menlo,Consolas,monospace}"
     "img{max-width:100%;border:1px solid #bbb}figure{margin:12px 0}"
     "figcaption{font-weight:600;margin-bottom:4px}"
-    ".pass{color:#0a7d2c}.fail{color:#b00020}.muted{color:#666}"
+    "p.l{font-weight:600;margin:16px 0 4px}.muted{color:#666}"
     "@media print{body{max-width:none}img{page-break-inside:avoid}}"
 )
 
 
-def _build_html(ctx: dict) -> str:
+def _ol(items: list[str]) -> str:
+    return "<ol>%s</ol>" % "".join("<li>%s</li>" % html.escape(x) for x in items)
+
+
+def _build_html(c: dict) -> str:
     e = html.escape
-    steps, verdict = ctx["steps"], ctx["verdict"]
-    cls = "pass" if verdict.result == "PASS" else "fail"
     h = ["<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
          "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-         "<title>Mission Write-up — %s</title><style>%s</style></head><body>"
-         % (e(ctx["codename"]), _HTML_CSS),
-         "<h1>Mission Write-up — %s</h1>" % e(ctx["codename"]),
-         "<table><tr><th>Target</th><td>%s</td></tr><tr><th>IPs</th><td>%s</td></tr>"
-         "<tr><th>Date / time</th><td>%s</td></tr><tr><th>Result</th>"
-         "<td class=\"%s\"><strong>%s</strong></td></tr></table>"
-         % (e(ctx["target"]), e(", ".join(ctx["ips"]) or "n/a"), e(ctx["when"]),
-            cls, e(verdict.result)),
-         "<h2>Mission requirements</h2><ul>"]
-    for req, done, detail in ctx["reqs"]:
-        h.append("<li>%s %s — %s</li>" % ("&#9745;" if done else "&#9744;",
-                                                e(req), e(detail)))
-    h.append("</ul><h2>Tools used</h2><table><tr><th>Tool</th><th>Version</th>"
-             "<th>Purpose</th></tr>")
-    for name, ver, purpose in ctx["tools"]:
-        h.append("<tr><td>%s</td><td>%s</td><td>%s</td></tr>"
-                 % (e(name), e(ver or "unknown"), e(purpose)))
-    h.append("</table><h2>Steps</h2>")
-    for i, s in enumerate(steps, 1):
-        h.append("<h3>Step %d: %s</h3><p><strong>Purpose:</strong> %s</p>"
-                 % (i, e(s.title), e(s.purpose)))
-        if s.tools:
-            h.append("<p><strong>Tools:</strong> %s</p>" % e(", ".join(s.tools)))
-        if s.commands:
-            h.append("<pre><code>%s</code></pre>" % e("\n".join(s.commands)))
-        h.append("<p><strong>Result:</strong> %s</p>" % e(s.result))
-        if s.artifacts:
-            h.append("<p><strong>Attachments:</strong></p><ul>%s</ul>" % "".join(
-                "<li><a href=\"%s\">%s</a></li>" % (e(x, True), e(x)) for x in s.artifacts))
-        for sh in s.shots:
-            cap, rel = _fig(sh)
-            if rel:
-                h.append("<figure><figcaption>%s</figcaption><img src=\"%s\" alt=\"%s\">"
-                         "</figure>" % (e(cap), e(rel, True), e(cap)))
-            else:
-                h.append("<p class=\"muted\"><strong>%s</strong></p>" % e(cap))
-    h.append("<h2>Conclusion</h2>")
-    if verdict.result == "PASS":
-        h.append("<p><strong class=\"pass\">PASS.</strong> No site or result in this "
-                 "mission is a possible finding or liability.</p>")
-    else:
-        h.append("<p><strong class=\"fail\">FAIL.</strong> Areas of concern are detailed "
-                 "below.</p><h3>Reasons for failure</h3><ul>%s</ul>"
-                 % ("".join("<li>%s</li>" % e(r) for r in verdict.reasons)
-                    or "<li>(no reason recorded)</li>"))
-        if verdict.full_findings:
-            h.append("<h3>Submitted to the Vuln queue</h3><p>Full findings are in "
-                     "<a href=\"%s\">%s</a>:</p><ul>" % (_RESULT_FILE, _RESULT_FILE))
-            for f in verdict.full_findings:
-                h.append("<li>%s [%s / %s] - <code>%s</code></li>" % (
-                    e(str(f.get("title", ""))), e(str(f.get("severity", ""))),
-                    e(str(f.get("confidence", ""))), e(str(f.get("target", "")))))
-            h.append("</ul>")
+         "<title>Mission write-up — %s</title><style>%s</style></head><body>"
+         % (e(c["codename"]), _HTML_CSS),
+         "<h1>Mission write-up — %s</h1>" % e(c["codename"])]
+    if c["when"]:
+        h.append("<p class=\"muted\">%s</p>" % e(c["when"]))
+    h += ["<h2>Testing Methodology</h2>",
+          "<p class=\"l\">Assets tested:</p>", _ol(c["assets"]) if c["assets"] else "<p>(none)</p>",
+          "<p class=\"l\">Tools used:</p>", _ol(c["tools"]) if c["tools"] else "<p>(none)</p>",
+          "<p class=\"l\">Steps:</p>", _ol(c["steps"]) if c["steps"] else "<p>(none)</p>",
+          "<h2>Conclusion</h2>",
+          "<p>Result: %s</p>" % e(c["result"]),
+          "<p class=\"l\">Testing conducted:</p>",
+          "<p>%s</p>" % (e(c["summary"]).replace("\n", "<br>") or "(none)"),
+          "<p>Mission result: %s</p>" % e(c["mission_result"])]
+    if c["failed"]:
+        h += ["<p class=\"l\">Concerns:</p>",
+              _ol(c["reasons"] or ["(no reason recorded)"])]
+    if c["queued"]:
+        h.append("<p>Findings submitted to the Vuln queue: see <a href=\"%s\">%s</a></p>"
+                 % (_RESULT_FILE, _RESULT_FILE))
+    h += ["<hr>", "<h2>Screenshots</h2>"]
+    h.append(_ol(["Screenshot %d: %s — screens/%s" % (sh.number, sh.caption, sh.final.name)
+                  for sh in c["shots"]]) if c["shots"] else "<p>(none)</p>")
+    for sh in c["shots"]:
+        cap = "Screenshot %d: %s" % (sh.number, sh.caption)
+        h.append("<figure><figcaption>%s</figcaption><img src=\"screens/%s\" alt=\"%s\">"
+                 "</figure>" % (e(cap), e(sh.final.name, True), e(cap)))
     h.append("<h2>Attachments</h2><ul>%s</ul>" % ("".join(
-        "<li><a href=\"%s\">%s</a></li>" % (e(x, True), e(x)) for x in ctx["attachments"])
+        "<li><a href=\"%s\">%s</a></li>" % (e(x, True), e(x)) for x in c["attachments"])
         or "<li>(none)</li>"))
-    h.append("<h2>Screenshot index</h2><table><tr><th>#</th><th>Caption</th>"
-             "<th>File</th></tr>")
-    for sh in ctx["shots"]:
-        if sh.number and sh.final:
-            h.append("<tr><td>%d</td><td>%s</td><td>screens/%s</td></tr>"
-                     % (sh.number, e(sh.caption), e(sh.final.name)))
-        else:
-            h.append("<tr><td>-</td><td>%s</td><td>not captured</td></tr>" % e(sh.caption))
-    h.append("</table>")
-    if ctx["notes"]:
+    if c["notes"]:
         h.append("<h2>Notes</h2><ul>%s</ul>"
-                 % "".join("<li>%s</li>" % e(n) for n in ctx["notes"]))
-    h.append("<hr><p class=\"muted\"><em>Authorized testing only: performed within the "
-             "agreed scope and rules of engagement.</em></p></body></html>\n")
+                 % "".join("<li>%s</li>" % e(n) for n in c["notes"]))
+    h.append("</body></html>\n")
     return "\n".join(h)
 
 
-def write_writeup(folder: Path, *, codename: str, target: str, ips: list[str],
-                  verdict, steps: list[Step], tools_used: dict[str, str],
+def write_writeup(folder: Path, *, codename: str, assets: list[str], verdict,
+                  steps: list[Step], tools_used: list[tuple[str, str]], summary: str,
                   attachments: list[str], notes: list[str] = (),
                   started: str = "", finished: str = "") -> tuple[Path, Path]:
-    purposes: dict[str, list[str]] = {}
-    for s in steps:
-        for t in s.tools:
-            purposes.setdefault(t, []).append(s.title)
-    names = list(tools_used) + [t for t in purposes if t not in tools_used]
-    tool_rows = [(n, tools_used.get(n, ""), "; ".join(purposes.get(n, [])) or "-")
-                 for n in names]
-    when = started if not finished else "%s – %s" % (started or "?", finished)
-    concl, _ = _conclusion_lines(verdict)
-    ctx = {
-        "codename": codename, "target": target, "ips": list(ips), "verdict": verdict,
-        "steps": steps, "attachments": list(attachments), "notes": list(notes),
-        "when": when or "n/a", "tools": tool_rows, "concl": concl,
-        "reqs": _requirements(steps, list(attachments)) + [_conclusion_req(verdict)],
-        "shots": [sh for s in steps for sh in s.shots],
-    }
+    c = _ctx(codename, assets, verdict, steps, tools_used, summary, attachments,
+             notes, started, finished)
     folder.mkdir(parents=True, exist_ok=True)
     md = folder / "mission-writeup.md"
     ht = folder / "mission-writeup.html"
-    md.write_text(_build_md(ctx), encoding="utf-8")
-    ht.write_text(_build_html(ctx), encoding="utf-8")
+    md.write_text(_build_md(c), encoding="utf-8")
+    ht.write_text(_build_html(c), encoding="utf-8")
     return md, ht
