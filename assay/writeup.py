@@ -46,8 +46,10 @@ def tool_version(name: str) -> str:
     """Best-effort 'name vX.Y.Z' string; '' if unknown. Never raises."""
     try:
         if name == "assay":
-            from assay import __version__
-            return "v%s" % __version__
+            # With the git build, so a write-up names the exact code it ran.
+            from assay import __version__, env
+            build = env.git_build_meta()
+            return "v%s%s" % (__version__, " (%s)" % build if build else "")
         from assay import tools
         if name in ("chromium", "chrome", "chromium-browser", "google-chrome"):
             from assay import mission

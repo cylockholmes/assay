@@ -620,6 +620,16 @@ off-scope requests.
 | A10 SSRF | out-of-band with callback correlation, in-band fetch-error oracle, internal host discovery, Host/proxy-header injection |
 | Host | active service confirmation (TCP banner, HTTP/`Server`, TLS cert, UDP query) with a sortable table and per-service enum commands; Redis / memcached / Elasticsearch / Docker API / kubelet / Jupyter proven unauthenticated with one read-only request; 18 NSE rules; 15 more service rules with the exact manual step |
 
+## Versions
+
+Every merged revision raises the version, numbered
+`MAJOR.MINOR[.PATCH[.REVISION]]` with trailing zeros left off: a feature takes
+1.1 to 1.2, a fix takes 1.2 to 1.2.1, and a small tweak takes 1.2.1 to
+1.2.1.1. `assay --version`, the report footer, the journal and mission
+write-ups all show it with the git build (`assay 1.1 (62d0e04)`), and each
+version is tagged `v<version>` on `main`. What changed in each one is in
+[CHANGELOG.md](CHANGELOG.md).
+
 ## Testing
 
 ```bash

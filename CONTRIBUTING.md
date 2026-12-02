@@ -20,6 +20,24 @@ python -m pytest tests/
 assay --version && assay modules
 ```
 
+## Versioning
+
+Every pull request raises the version; CI fails one that does not. Note the
+change under **Unreleased** in `CHANGELOG.md`, then pick the part to bump:
+
+```bash
+python dev/release.py bump minor      # new feature or behaviour: 1.1.1 -> 1.2
+python dev/release.py bump patch      # bug fix: 1.1 -> 1.1.1
+python dev/release.py bump revision   # docs, wording, CI: 1.1 -> 1.1.0.1
+python dev/release.py bump major      # breaks usage or output: 1.2 -> 2.0
+```
+
+That rewrites `__version__` in `assay/__init__.py` (the only place the version
+lives) and dates the changelog section. Merging to `main` tags the commit
+`v<version>`; publishing to PyPI is a separate step, done by creating a GitHub
+release from that tag. Dependabot PRs and PRs labelled `skip-version` are
+exempt from the check.
+
 ## Guidelines
 
 - Every subprocess call is an argv list; never use `shell=True`.
