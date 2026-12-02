@@ -449,11 +449,14 @@ def _ask_codename(targets: list[str]) -> str:
     """
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return ""
+    from rich.markup import escape
+
+    from assay.wizard import default_tag
     derived = Config.slug_for(targets)
     try:
         answer = console.input(
             "\n  [bold]engagement codename[/bold] "
-            "[dim](Enter for '%s')[/dim]: " % derived)
+            "[dim]%s[/dim]: " % escape(default_tag(derived)))
     except (EOFError, KeyboardInterrupt):
         console.print()
         return ""
@@ -709,7 +712,7 @@ def _decide_rescan(cfg) -> None:
                       "partially-swept hosts are still scanned[/dim]")
         return
     try:
-        answer = input("  re-scan those already-covered hosts? [y/N] ").strip().lower()
+        answer = input("  re-scan those already-covered hosts? [y/N] [default: no] ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         answer = ""
     cfg.rescan = answer in ("y", "yes")
@@ -752,7 +755,7 @@ def _finalize_content(engine, args) -> None:
         "terminal)" % n)
     try:
         answer = input("  resume them now from where each stopped (may take "
-                       "hours)? [y/N] ").strip().lower()
+                       "hours)? [y/N] [default: no] ").strip().lower()
     except EOFError:
         return
     if answer not in ("y", "yes"):
@@ -1184,7 +1187,7 @@ def run_ai(store: Store, cfg: Config, args, assets: dict,
             "AI triage is ready to send the redacted payload - approve at the "
             "terminal?")
         try:
-            answer = input("  send? [y/N] ").strip().lower()
+            answer = input("  send? [y/N] [default: no] ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             answer = "n"
         if answer not in ("y", "yes"):
@@ -1768,7 +1771,7 @@ def cmd_followup(args) -> int:
 
         if not approve_all:
             try:
-                answer = input("    run this? [y/N/a/q] ").strip().lower()
+                answer = input("    run this? [y/N/a/q] [default: no] ").strip().lower()
             except (EOFError, KeyboardInterrupt):
                 answer = "q"
             if answer == "q":
@@ -1854,7 +1857,7 @@ def _do_install(only=None, include_optional=True, dry_run=False,
                           "Re-run with --yes, or use --dry-run to review first.")
             return 2
         try:
-            answer = input("\n  proceed? [y/N] ").strip().lower()
+            answer = input("\n  proceed? [y/N] [default: no] ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             answer = "n"
         if answer not in ("y", "yes"):

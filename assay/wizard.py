@@ -25,11 +25,19 @@ def interactive() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+def default_tag(value) -> str:
+    """The "[default: X]" every question ends with, so the answer Enter gives
+    is spelled out rather than left to a capital letter."""
+    if isinstance(value, bool):
+        value = "yes" if value else "no"
+    return "[default: %s]" % value
+
+
 def _yes_no(ask: Ask, text: str, default: bool, hint: str = "") -> bool:
     suffix = "[Y/n]" if default else "[y/N]"
     while True:
-        raw = ask("  %s %s %s: " % (text, suffix, ("(%s)" % hint) if hint else "")
-                  ).strip().lower()
+        raw = ask("  %s %s%s %s: " % (text, suffix, (" (%s)" % hint) if hint else "",
+                                     default_tag(default))).strip().lower()
         if not raw:
             return default
         if raw in ("y", "yes"):
@@ -41,7 +49,7 @@ def _yes_no(ask: Ask, text: str, default: bool, hint: str = "") -> bool:
 def _choice(ask: Ask, text: str, options: Sequence[str], default: str) -> str:
     shown = "/".join(o.upper() if o == default else o for o in options)
     while True:
-        raw = ask("  %s [%s]: " % (text, shown)).strip().lower()
+        raw = ask("  %s [%s] %s: " % (text, shown, default_tag(default))).strip().lower()
         if not raw:
             return default
         hit = [o for o in options if o == raw or o.startswith(raw)]
@@ -51,7 +59,7 @@ def _choice(ask: Ask, text: str, options: Sequence[str], default: str) -> str:
 
 def _number(ask: Ask, text: str, default: int, lo: int, hi: int) -> int:
     while True:
-        raw = ask("  %s [%d]: " % (text, default)).strip()
+        raw = ask("  %s %s: " % (text, default_tag(default))).strip()
         if not raw:
             return default
         if raw.isdigit() and lo <= int(raw) <= hi:
@@ -90,7 +98,7 @@ def ask_options(args, ask: Ask, say: Callable[[str], None] = print) -> list[str]
     # not everything. Only worth asking on the full-range profile.
     if args.profile == "deep" and getattr(args, "sweep_batches", None) is None:
         args.sweep_batches = _number(
-            ask, "split the port sweep into how many batches? (0 = automatic)",
+            ask, "split the port sweep into how many batches? (0 = automatic, 1-50)",
             0, 0, 50)
         if args.sweep_batches:
             chosen.append("%d sweep batches" % args.sweep_batches)
@@ -119,7 +127,7 @@ def ask_options(args, ask: Ask, say: Callable[[str], None] = print) -> list[str]
         args.ai_backend = _choice(ask, "AI backend - claude-cli (your plan) / api "
                                        "(billed per token)", BACKENDS, "claude-cli")
     if loop and not getattr(args, "ai_loop_rounds", None):
-        args.ai_loop_rounds = _number(ask, "max AI rounds", 3, 1, 10)
+        args.ai_loop_rounds = _number(ask, "max AI rounds (1-10)", 3, 1, 10)
     if use_ai:
         chosen.append("AI loop" if loop else "AI triage")
     return chosen

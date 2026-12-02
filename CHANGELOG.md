@@ -17,6 +17,13 @@ Add notes under **Unreleased** as you work, then run
 
 ## Unreleased
 
+## [1.2] - 2026-12-02
+
+### Changed
+
+- Every question in the start menu shows its default as `[default: X]`, and Enter takes it: the codename, each scan option, the API-key prompts and the yes/no confirmations.
+- Mission mode asks all of its questions up front, before anything runs: the codename, whether to take landing-page screenshots, and the scan's start menu. The answers go to the scan as flags, so it asks nothing mid-run. `-n/--codename`, other flags, `--quiet`, `--no-prompt` and a missing terminal skip the questions as before.
+
 ## [1.1] - 2026-12-02
 
 ### Added

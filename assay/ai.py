@@ -371,7 +371,7 @@ def prompt_for_key(console=None) -> bool:
         "first with --ai-dry-run.[/dim]")
     say("  [dim]Leave blank to skip AI triage; the scan results are unaffected.[/dim]")
     try:
-        key = getpass.getpass("  API key (input hidden): ").strip()
+        key = getpass.getpass("  API key (input hidden) [default: skip AI triage]: ").strip()
     except (EOFError, KeyboardInterrupt):
         return False
     if not key:

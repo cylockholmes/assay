@@ -685,6 +685,77 @@ def split_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     return ns, scan_args
 
 
+def ask_codename(scan_args: list[str]) -> str:
+    """Ask for the engagement codename before anything runs, as `assay scan`
+    does. The mission's reachability check and spider come before the scan, so
+    leaving the question to the scan would hold it back until they finish.
+
+    Returns "" with no terminal, or with --quiet, which keeps the scan's own
+    target-derived folder name."""
+    if any(a in ("-q", "--quiet") for a in scan_args):
+        return ""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return ""
+    from assay import cli
+    from assay.config import Config
+    targets = scan_scope(scan_args).targets
+    # Enter keeps the target-derived name; it is passed on as -n so the scan,
+    # run later without questions, lands in the same folder.
+    return cli._ask_codename(targets) or Config.slug_for(targets)
+
+
+# The start-menu answers that become `assay scan` flags, so the scan run
+# later in the mission takes them as given instead of asking again.
+_ANSWER_FLAGS = (
+    ("profile", "--profile"), ("sweep_batches", "--sweep-batches"),
+    ("ai_backend", "--ai-backend"), ("ai_loop_rounds", "--ai-loop-rounds"),
+)
+_ANSWER_SWITCHES = (
+    ("no_expand", "--no-expand"), ("no_passive", "--no-passive"), ("no_udp", "--no-udp"),
+    ("no_deep_ports", "--no-deep-ports"), ("aggressive", "--aggressive"),
+    ("ai", "--ai"), ("ai_loop", "--ai-loop"),
+)
+
+
+def answers_to_flags(args: argparse.Namespace) -> list[str]:
+    flags: list[str] = []
+    for attr, flag in _ANSWER_FLAGS:
+        v = getattr(args, attr, None)
+        if v is not None and v != "":
+            flags += [flag, str(v)]
+    for attr, flag in _ANSWER_SWITCHES:
+        if getattr(args, attr, False):
+            flags.append(flag)
+    return flags
+
+
+def ask_start_menu(ns: argparse.Namespace, scan_args: list[str]) -> list[str]:
+    """Ask every question at the start, each with its default shown: the
+    mission's own, then the scan's start menu. The answers go to the scan as
+    flags with --no-prompt, so nothing is asked once the mission is running.
+
+    With no terminal, --quiet or --no-prompt nothing is asked and the
+    defaults apply, as before."""
+    if any(a in ("-q", "--quiet", "--no-prompt") for a in scan_args):
+        return scan_args
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return scan_args
+    from rich.markup import escape
+
+    from assay import cli, wizard
+    ask = lambda q: cli.console.input(escape(q))  # noqa: E731
+    cli.console.print("\n  [bold]mission options[/bold] [dim](Enter accepts the default)[/dim]")
+    if not ns.no_screens and not wizard._yes_no(
+            ask, "landing-page screenshots?", True, "needs Chromium"):
+        ns.no_screens = True
+    try:
+        args = cli.build_parser().parse_args(["scan"] + list(scan_args))
+    except SystemExit:
+        return scan_args            # let the scan itself report the bad flag
+    cli._ask_scan_options(args)
+    return list(scan_args) + answers_to_flags(args) + ["--no-prompt"]
+
+
 def find_folder(out: Path, name: str) -> Path | None:
     """The engagement folder the scan wrote: <out>/<name>, or, when the operator
     answered the codename prompt, the most recently updated one."""
@@ -1186,6 +1257,11 @@ def main(argv: list[str] | None = None) -> int:
         print(__doc__)
         return 0
     ns, scan_args = split_args(argv)
+    if not ns.name:
+        ns.name = ask_codename(scan_args)
+        if ns.name:
+            scan_args += ["-n", ns.name]
+    scan_args = ask_start_menu(ns, scan_args)
     v = mission(scan_args, Path(ns.out), ns.name, not ns.no_screens, ns.skip_scan)
     return 0 if v.passed else 2
 

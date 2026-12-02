@@ -353,3 +353,104 @@ class InventoryPersistTests(unittest.TestCase):
         Engine._persist_inventory(eng)
         self.assertEqual(saved["hosts"], [("app.example.com", "192.0.2.10")])
         self.assertEqual(saved["web"], ["http://app.example.com:8080/"])
+
+
+class CodenamePromptTests(unittest.TestCase):
+    """The mission asks for the codename first, before reachability or the
+    spider, and hands the answer to the scan as -n."""
+
+    def _run(self, argv, answer="lab-op", tty=True):
+        seen = {}
+
+        def fake_mission(scan_args, out, name, screens, skip):
+            seen.update(scan_args=scan_args, name=name)
+            return mission.Verdict(result="PASS")
+
+        with mock.patch.object(mission, "mission", side_effect=fake_mission), \
+             mock.patch("sys.stdin.isatty", return_value=tty), \
+             mock.patch("sys.stdout.isatty", return_value=tty), \
+             mock.patch("assay.cli._ask_codename", return_value=answer) as ask, \
+             mock.patch.object(mission, "ask_start_menu", side_effect=lambda ns, a: a):
+            mission.main(argv)
+        return seen, ask
+
+    def test_asks_when_no_codename_given(self):
+        seen, ask = self._run(["app.example.com"])
+        ask.assert_called_once()
+        self.assertEqual(seen["name"], "lab-op")
+        self.assertEqual(seen["scan_args"][-2:], ["-n", "lab-op"])
+
+    def test_flag_skips_the_question(self):
+        seen, ask = self._run(["app.example.com", "-n", "given"])
+        ask.assert_not_called()
+        self.assertEqual(seen["name"], "given")
+
+    def test_no_terminal_or_quiet_skips_the_question(self):
+        for argv, tty in ((["app.example.com"], False), (["app.example.com", "-q"], True)):
+            seen, ask = self._run(argv, tty=tty)
+            ask.assert_not_called()
+            self.assertEqual(seen["name"], "")
+            self.assertNotIn("-n", seen["scan_args"])
+
+    def test_enter_keeps_the_derived_name(self):
+        from assay.config import Config
+        seen, _ = self._run(["app.example.com"], answer="")
+        derived = Config.slug_for(["app.example.com"])
+        self.assertEqual(seen["name"], derived)
+        self.assertEqual(seen["scan_args"][-2:], ["-n", derived])
+
+
+class StartMenuTests(unittest.TestCase):
+    """Every question is asked at the start, before the mission runs anything,
+    and the scan it starts later asks nothing."""
+
+    def _menu(self, argv, answers, tty=True):
+        from assay import cli
+        ns, scan_args = mission.split_args(argv)
+        asked: list[str] = []
+        replies = iter(answers)
+
+        def fake_input(q):
+            asked.append(q)
+            return next(replies, "")
+
+        with mock.patch("sys.stdin.isatty", return_value=tty), \
+             mock.patch("sys.stdout.isatty", return_value=tty), \
+             mock.patch.object(cli.console, "input", side_effect=fake_input), \
+             mock.patch.object(cli.console, "print"), \
+             mock.patch("assay.netlas.prompt_for_key"):
+            out = mission.ask_start_menu(ns, scan_args)
+        return ns, out, asked
+
+    def test_every_question_shows_its_default(self):
+        _, _, asked = self._menu(["app.example.com"], [])
+        self.assertGreater(len(asked), 4)
+        for q in asked:
+            self.assertIn("[default:", q, q)
+
+    def test_answers_become_scan_flags_and_the_scan_asks_nothing(self):
+        from assay import cli
+        # screenshots: no, depth: deep, then Enter for everything else
+        ns, out, _ = self._menu(["app.example.com"], ["n", "deep"])
+        self.assertTrue(ns.no_screens)
+        self.assertIn("--no-prompt", out)
+        self.assertEqual(out[out.index("--profile") + 1], "deep")
+        args = cli.build_parser().parse_args(["scan"] + out)
+        self.assertTrue(args.no_prompt)
+        self.assertEqual(args.profile, "deep")
+
+    def test_defaults_match_a_scan_with_no_questions(self):
+        from assay import cli
+        _, out, _ = self._menu(["app.example.com"], [])
+        args = cli.build_parser().parse_args(["scan"] + out)
+        self.assertEqual(args.profile, "standard")
+        for off in ("no_expand", "no_passive", "no_udp", "no_deep_ports",
+                    "aggressive", "ai", "ai_loop"):
+            self.assertFalse(getattr(args, off), off)
+
+    def test_no_terminal_or_no_prompt_asks_nothing(self):
+        for argv, tty in ((["app.example.com"], False),
+                          (["app.example.com", "--no-prompt"], True)):
+            ns, out, asked = self._menu(argv, [], tty=tty)
+            self.assertEqual(asked, [])
+            self.assertNotIn("--profile", out)
