@@ -1,18 +1,19 @@
 """`assay mission <same arguments as assay scan>` - mission run and evidence bundle.
 
 Takes exactly what `assay scan` takes (hosts, URLs, a target file, a Burp scope
-export, and every scan flag), runs that scan in this terminal so the usual
-codename and option questions appear, then adds what a mission report needs:
+export, and every scan flag) and runs the mission in its own order:
 
-  * spider-report.{json,txt}   crawl of each live web origin (katana, else native)
-  * subdomains.txt             only written when something is found
-  * associated domains         other base domains tied to each target IP
-                               (reverse DNS + TLS certificate names), probed by
-                               connecting to the in-scope IP with a Host header
-  * screens/                   headless-Chromium screenshots (each web origin and
-                               each associated base domain's landing page)
-  * conclusion.md              PASS/FAIL with reasons, methods and artifacts
-  * mission-<codename>.zip     everything above plus report.html/activity.log
+  1. reachability of each in-scope origin (curl -skI)
+  2. spider (katana pinned to the origin, else native) -> spider-report.*
+  3. vulnerability scan: `assay scan` in this terminal, seeded with the
+     spider's URLs -> report.html, scanner-report.*
+  4. other base domains on the target IP, any open web port (port sweep,
+     PTR, TLS names, Host-header requests to the in-scope IP)
+  5. landing-page screenshots (target + each other base domain)
+  6. subdomain enumeration -> subdomains.txt when something is found
+  then mission-writeup.{md,html} in the standard mission template, numbered
+  screenshots that show each command and its output, and
+  mission-<codename>.zip with everything.
 
 Mission-only flags: --no-screens, --skip-scan (reuse an existing assay.db).
 Everything else is passed to `assay scan` unchanged.
@@ -33,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import shutil
 import socket
 import sqlite3
@@ -264,6 +266,7 @@ class ScanScope:
     avoid_rx: object = None                # compiled avoid regex or None
     headers: dict = field(default_factory=dict)
     tune: dict = field(default_factory=lambda: {"concurrency": 10, "rate": 30})
+    targets: list = field(default_factory=list)   # what the scan will scan
 
     def allows(self, host: str) -> bool:
         if not host:
@@ -301,7 +304,8 @@ def scan_scope(scan_args: list[str], run_targets: list[str] | None = None) -> Sc
         tune = {"concurrency": min(cfg.concurrency or 10, 10), "rate": cfg.rate or 30}
         if cfg.proxy and not tools.PROXY:
             tools.PROXY = cfg.proxy
-        return ScanScope(cfg.scope, cfg.avoid_regex(), cfg.tool_headers(), tune)
+        return ScanScope(cfg.scope, cfg.avoid_regex(), cfg.tool_headers(), tune,
+                         list(cfg.targets))
     except (SystemExit, Exception):  # noqa: BLE001
         pass
     from assay import targets as tload
@@ -309,7 +313,7 @@ def scan_scope(scan_args: list[str], run_targets: list[str] | None = None) -> Sc
         parsed = tload.parse("\n".join(run_targets or []))
         allow, deny = tload.as_scope(parsed)
         sc = Scope(allow=allow, deny=deny)
-        return ScanScope(None if sc.permissive else sc)
+        return ScanScope(None if sc.permissive else sc, targets=list(parsed.targets))
     except Exception:  # noqa: BLE001
         return ScanScope()
 
@@ -431,9 +435,9 @@ def clean_names(names: Iterable[str], apex: str) -> list[str]:
     return sorted(out)
 
 
-def enum_subdomains(apex: str, extra: Iterable[str] = ()) -> list[str]:
+def enum_subdomains(apex: str, extra: Iterable[str] = (), subfinder: bool = True) -> list[str]:
     found: list[str] = list(extra)
-    if tools.have("subfinder"):
+    if subfinder and tools.have("subfinder"):
         p = tools.run(["subfinder", "-d", apex, "-silent"], timeout=180)
         found += (p.out or "").splitlines()
     status, _, body = _fetch("https://crt.sh/?q=%25." + apex + "&output=json", timeout=25)
@@ -571,20 +575,23 @@ def resolver_rules(url: str, resolve_to: tuple[str, str] | None = None) -> str:
 
 
 def screenshot(url: str, dest: Path, resolve_to: tuple[str, str] | None = None,
-               timeout: int = 45) -> bool:
+               timeout: int = 45, height: int = 768) -> bool:
     """Headless Chromium, held to the page's own host (see resolver_rules)."""
     exe = chrome_bin()
     if not exe:
         return False
     dest.parent.mkdir(parents=True, exist_ok=True)
     argv = [exe, "--headless", "--disable-gpu", "--no-sandbox", "--hide-scrollbars",
-            "--ignore-certificate-errors", "--window-size=1366,768",
+            "--ignore-certificate-errors", "--window-size=1366,%d" % height,
             "--no-first-run", "--no-default-browser-check", "--disable-extensions",
             "--disable-background-networking", "--disable-component-update",
             "--disable-sync", "--metrics-recording-only", "--no-pings",
             "--virtual-time-budget=8000",
             "--screenshot=%s" % dest]
-    if not url.startswith("file:"):
+    if url.startswith("file:"):
+        # Local evidence pages may embed a landing-page PNG by file URL.
+        argv.append("--allow-file-access-from-files")
+    else:
         # No --proxy-server even when the scan used Burp: name resolution
         # then happens at the proxy and these rules would no longer hold.
         argv.append("--host-resolver-rules=%s" % resolver_rules(url, resolve_to))
@@ -755,222 +762,417 @@ def _now() -> str:
     return datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
 
 
+MISSION_WEB_PORTS = (80, 443, 8080, 8443, 8000, 8008, 8081, 8888, 3000, 5000,
+                     7001, 9000, 9090, 9443, 10000, 4443, 8181)
+
+
+def _sh(argv: list[str]) -> str:
+    return shlex.join(str(a) for a in argv)
+
+
+def run_cmd(argv: list[str], timeout: float = 30, stdin: str = "") -> str:
+    """Run a real tool and return what it printed, for the evidence capture."""
+    try:
+        p = tools.run(argv, timeout=timeout, stdin=stdin)
+    except Exception as exc:  # noqa: BLE001 - evidence, never fatal
+        return "(could not run: %s)" % type(exc).__name__
+    text = (p.out or "").rstrip()
+    if p.err and p.err.strip():
+        text = (text + "\n" if text else "") + p.err.rstrip()
+    if p.timed_out:
+        text += "\n(timed out after %ds)" % timeout
+    return text or "(no output, exit %s)" % p.rc
+
+
+def target_origins(targets: Iterable[str]) -> list[str]:
+    """Start URLs for the mission's own reachability check: a URL target as
+    given, a hostname on both schemes. CIDRs and wildcards are left to the
+    scan; an IP gets both schemes like a host."""
+    out: list[str] = []
+
+    def add(u: str) -> None:
+        p = urlsplit(u)
+        if p.scheme in ("http", "https") and p.hostname:
+            default = 443 if p.scheme == "https" else 80
+            port = ":%d" % p.port if p.port and p.port != default else ""
+            o = "%s://%s%s/" % (p.scheme, p.hostname, port)
+            if o not in out:
+                out.append(o)
+
+    for t in targets:
+        t = (t or "").strip()
+        if not t or t.startswith("*") or "/" in t.split("://")[-1].rstrip("/") and "://" not in t:
+            continue
+        if "://" in t:
+            add(t)
+        else:
+            add("https://%s/" % t)
+            add("http://%s/" % t)
+    return out[:CAP * 2]
+
+
+def check_reachable(origins: list[str], sc: ScanScope) -> tuple[list[dict], list[tuple[str, str]]]:
+    """Step 1: is each in-scope origin answering? curl when installed (its
+    own output is the evidence), else the native client."""
+    rows, blocks = [], []
+    for o in origins:
+        host = urlsplit(o).hostname or ""
+        if not sc.allows(host):
+            continue
+        ip = host if _IPV4.match(host) else resolve(host)
+        if tools.have("curl"):
+            argv = ["curl", "-skI", "--max-time", "10", "-A", UA, o]
+            text = run_cmd(argv, timeout=20)
+            m = re.search(r"^HTTP/\S+\s+(\d{3})", text, re.M)
+            status = int(m.group(1)) if m else 0
+            blocks.append((_sh(argv), "\n".join(text.splitlines()[:14])))
+        else:
+            status, ctype, _ = _fetch(o)
+            blocks.append(("GET %s  (assay native HTTP client)" % o,
+                           "HTTP %s %s" % (status or "no answer", ctype)))
+        rows.append({"origin": o, "host": host, "ip": ip, "status": status,
+                     "reachable": bool(status)})
+    return rows, blocks
+
+
+def write_seed_har(urls: list[str], dest: Path) -> Path:
+    """The spider's URLs as a minimal HAR, which `assay scan --seed` reads."""
+    entries = [{"request": {"method": "GET", "url": u, "headers": []},
+                "response": {"status": 200, "content": {"text": ""}}} for u in urls]
+    dest.write_text(json.dumps({"log": {"version": "1.2", "entries": entries}}))
+    return dest
+
+
+def port_sweep(ip: str, ports: Iterable[int]) -> tuple[list[int], tuple[str, str]]:
+    """Open web ports on the target's own IP (the "any other ports" part of
+    the mission): nmap when installed, else a TCP connect sweep."""
+    ports = sorted(set(ports))
+    if tools.have("nmap"):
+        argv = ["nmap", "-Pn", "-n", "--open", "-T4", "-p", ",".join(map(str, ports)), ip]
+        text = run_cmd(argv, timeout=180)
+        found = sorted({int(m) for m in re.findall(r"^(\d+)/tcp\s+open", text, re.M)})
+        return found, (_sh(argv), "\n".join(ln for ln in text.splitlines()
+                                            if not ln.startswith("Starting Nmap")))
+    found = []
+    for p in ports:
+        try:
+            with socket.create_connection((ip, p), timeout=3):
+                found.append(p)
+        except OSError:
+            continue
+    return found, ("TCP connect sweep of %s ports %s  (assay native)" % (ip, ",".join(map(str, ports))),
+                   "\n".join("%d/tcp open" % p for p in found) or "no open ports")
+
+
+def ptr_evidence(ip: str) -> tuple[str, str]:
+    if tools.have("dig"):
+        argv = ["dig", "+short", "-x", ip]
+        return _sh(argv), run_cmd(argv, timeout=15)
+    try:
+        return "reverse DNS lookup of %s  (python socket)" % ip, socket.gethostbyaddr(ip)[0]
+    except OSError:
+        return "reverse DNS lookup of %s  (python socket)" % ip, "no PTR record"
+
+
+def cert_evidence(ip: str, port: int, sni: str) -> tuple[str, str]:
+    """TLS names on ip:port, shown as the openssl command that reads them."""
+    names = cert_names(ip, port)
+    if tools.have("openssl"):
+        argv = ["openssl", "s_client", "-connect", "%s:%d" % (ip, port), "-servername", sni,
+                "-showcerts"]
+        text = run_cmd(argv, timeout=15, stdin="")
+        subj = [ln.strip() for ln in text.splitlines() if ln.strip().startswith(("subject=", "issuer="))][:2]
+        return (_sh(argv) + "  # + subjectAltName",
+                "\n".join(subj + ["DNS names: %s" % (", ".join(names) or "none")]))
+    return ("TLS certificate names on %s:%d  (python ssl)" % (ip, port),
+            "DNS names: %s" % (", ".join(names) or "none"))
+
+
+def host_header_probe(ip: str, domain: str, port: int, scheme: str) -> tuple[str, str]:
+    if tools.have("curl"):
+        argv = ["curl", "-skI", "--max-time", "8", "--resolve", "%s:%d:%s" % (domain, port, ip),
+                "%s://%s:%d/" % (scheme, domain, port)]
+        return _sh(argv), "\n".join(run_cmd(argv, timeout=15).splitlines()[:10])
+    status, ctype, _ = _fetch("%s://%s:%d/" % (scheme, domain, port), timeout=8, host=domain, ip=ip)
+    return ("GET %s://%s:%d/ via %s  (assay native)" % (scheme, domain, port, ip),
+            "HTTP %s %s" % (status, ctype))
+
+
+def scope_assets(sc: ScanScope, origins: list[str]) -> list[str]:
+    """Assets tested, as the write-up lists them: a whole-domain scope is
+    named once (*.example.com), otherwise each URL."""
+    assets: list[str] = []
+    allow = list(getattr(sc.scope, "allow", []) or [])
+    for a in allow:
+        if a.startswith("*."):
+            assets.append(a)
+    covered = {a[2:] for a in assets}
+    for o in origins:
+        h = urlsplit(o).hostname or ""
+        if any(h == c or h.endswith("." + c) for c in covered):
+            continue
+        assets.append(o)
+    return assets or [str(t) for t in sc.targets]
+
+
 def mission(scan_args: list[str], out: Path, name: str = "", screens: bool = True,
             skip_scan: bool = False) -> Verdict:
+    """The mission flow, in the mission's own order:
+
+      1. confirm the in-scope target answers
+      2. spider it
+      3. vulnerability scan (assay scan, seeded with the spider's URLs)
+      4. other base domains on the target IP, on any open web port
+      5. landing-page screenshots (target + each other base domain)
+      6. subdomain enumeration
+      7. verdict + write-up, all read from the scan's own assay.db
+    """
+    import tempfile
+
     from assay import writeup as wu
     started = _now()
-    err = "" if skip_scan else run_scan(scan_args)
-    folder = find_folder(out, name)
-    if folder is None:
-        print("[mission] no engagement folder found under %s - did the scan run?" % out)
-        return Verdict(result="FAIL", reasons=["no scan output found under %s" % out])
-    codename = folder.name if folder != out else (name or out.name)
-    db = load_db(folder / "assay.db")
-    runs = load_tool_runs(folder / "assay.db")
-    pl = plan(db)
-    sc = scan_scope(scan_args, db["run_targets"])
-    # Only origins the scan's scope allows are spidered or screenshotted.
-    origins = [o for o in pl["origins"] if sc.allows(urlsplit(o).hostname or "")]
-    dropped = [o for o in pl["origins"] if o not in origins]
-    methods = ["assay scan %s: ports, services, web checks, nuclei, CVE lookup" % " ".join(scan_args)]
-    notes: list[str] = []
-    if dropped:
-        notes.append("not spidered (outside the scan's scope): %s" % ", ".join(dropped))
     can_shoot = screens and bool(chrome_bin())
+    notes: list[str] = []
     if screens and not can_shoot:
         notes.append("no headless Chromium found (install chromium); screenshots skipped")
-    steps: list = []
+    stage = Path(tempfile.mkdtemp(prefix="assay-mission-"))
+    sc = scan_scope(scan_args)
 
-    def evidence(step, caption: str, command: str, output: str, key: str) -> None:
-        if can_shoot:
-            step.shots.append(wu.evidence_shot(folder, caption, command, output, key))
+    # 1. reachability ----------------------------------------------------
+    print("[mission] 1/6 reachability")
+    reach, reach_blocks = check_reachable(target_origins(sc.targets), sc)
+    live = [r["origin"] for r in reach if r["reachable"]]
 
-    # Step 1 - live web origins the scan confirmed
-    s1 = wu.Step(
-        title="Identify live web origins and services on the target",
-        purpose="Establish exactly what the spider and scanner will run against.",
-        tools=["assay"] + sorted({r["tool"] for r in runs
-                                  if r.get("tool") in ("naabu", "nmap", "httpx", "dnsx")}),
-        commands=["assay scan " + " ".join(scan_args)],
-        result="%d host(s), %d web endpoint(s); %d origin(s) in scope for the mission: %s"
-               % (len(db["hosts"]), len(db["web"]), len(origins), ", ".join(origins) or "none"),
-        artifacts=["report.html"] if (folder / "report.html").exists() else [])
-    host_lines = ["%-40s %-16s ports %s" % (h["host"], h["ip"] or "-",
-                                            ",".join(map(str, open_ports([h]))) or "-")
-                  for h in db["hosts"]]
-    web_lines = ["%-60s %s %s" % (w["url"], w.get("status") or "-", (w.get("title") or "")[:40])
-                 for w in db["web"]]
-    evidence(s1, "Live hosts and web endpoints", "assay scan " + " ".join(scan_args),
-             _excerpt(["# hosts"] + host_lines + ["", "# web endpoints"] + web_lines), "step1-live")
-    steps.append(s1)
-
-    # Step 2 - spider
+    # 2. spider ----------------------------------------------------------
+    print("[mission] 2/6 spider over %d live origin(s)" % len(live))
     rows: list[dict] = []
     tool = "native"
-    spider_cmds = []
-    for o in origins:
+    spider_blocks: list[tuple[str, str]] = []
+    for o in live:
         got = katana_spider(o, ctx=sc)
         if got:
             tool = "katana"
             rx = tools.katana_origin_regex([o])
-            spider_cmds.append("katana -u %s -d 3 -fs fqdn -cs '%s' -mr '%s' -kf all -jsonl"
-                               % (o, rx, rx))
+            cmd = "katana -u %s -d 3 -fs fqdn -cs '%s' -mr '%s' -kf all -jsonl" % (o, rx, rx)
         else:
             got = native_spider(o, allow=sc.allows, avoid=sc.avoids)
-            spider_cmds.append("native same-host link walk from %s (depth 3, 150 pages)" % o)
+            cmd = "assay native spider %s (same origin, depth 3, 150 pages)" % o
+        spider_blocks.append((cmd, "\n".join(r["url"] for r in got[:40])
+                              + ("\n... %d URL(s) total" % len(got) if len(got) > 40 else "")))
         rows += got
-    write_spider(rows, folder, tool)
-    methods.append("spider with %s over %d origin(s): %d URLs" % (tool, len(origins), len(rows)))
-    s2 = wu.Step(
-        title="Spider the target (crawl)",
-        purpose="Spec: scan the URL with a spider; the spider report is attached.",
-        tools=[tool if tool == "katana" else "assay native spider"],
-        commands=spider_cmds or ["(no live web origin in scope to spider)"],
-        result="%d in-scope URL(s) crawled across %d origin(s); every URL is on the "
-               "origin's own host." % (len(rows), len(origins)),
-        artifacts=["spider-report.txt", "spider-report.json"])
-    evidence(s2, "Spider report (%s)" % tool, spider_cmds[0] if spider_cmds else "spider",
-             (folder / "spider-report.txt").read_text(), "step2-spider")
-    steps.append(s2)
+    write_spider(rows, stage, tool)
+    seed = write_seed_har([r["url"] for r in rows], stage / "spider-seed.har") if rows else None
 
-    # Step 3 - vulnerability scanner
+    # 3. vulnerability scan ---------------------------------------------
+    print("[mission] 3/6 vulnerability scan")
+    full_args = list(scan_args) + (["--seed", str(seed)] if seed else [])
+    err = "" if skip_scan else run_scan(full_args)
+    folder = find_folder(out, name)
+    if folder is None:
+        print("[mission] no engagement folder found under %s - did the scan run?" % out)
+        return Verdict(result="FAIL", reasons=["no scan output found under %s" % out])
+    for f in stage.iterdir():
+        shutil.move(str(f), str(folder / f.name))
+    shutil.rmtree(stage, ignore_errors=True)
+    codename = folder.name if folder != out else (name or out.name)
+    db = load_db(folder / "assay.db")
+    runs = load_tool_runs(folder / "assay.db")
+    pl = plan(db)
     scanner_files = wu.write_scanner_report(folder, db["findings"], runs)
-    live = [f for f in db["findings"] if (f.get("status") or "new") not in MUTED]
-    scanners = sorted({r["tool"] for r in runs if r.get("tool") in ("nuclei", "ffuf", "arjun",
-                                                                     "sqlmap", "whatweb")})
-    s3 = wu.Step(
-        title="Run the vulnerability scanner",
-        purpose="Spec: run a vulnerability scanner after the spider; the scanner report is attached.",
-        tools=["assay"] + scanners,
-        commands=["assay scan %s (web modules%s)" % (" ".join(scan_args),
-                                                     ", " + ", ".join(scanners) if scanners else "")],
-        result="%d finding(s) open (%d CHASE, %d LOOK, %d NOTE)." % (
-            len(live), sum(f.get("triage") == "CHASE" for f in live),
-            sum(f.get("triage") == "LOOK" for f in live),
-            sum(f.get("triage") == "NOTE" for f in live)),
-        artifacts=scanner_files + (["report.html"] if (folder / "report.html").exists() else []))
-    if (folder / "scanner-report.txt").exists():
-        evidence(s3, "Vulnerability scanner report", "assay scan (scanner results)",
-                 (folder / "scanner-report.txt").read_text(), "step3-scanner")
-    steps.append(s3)
 
-    # Step 4 - other base domains on the target IP(s) and other ports
+    # 4. other base domains on the target IP(s), any open web port ------
+    print("[mission] 4/6 other base domains on the target IP")
+    ips: dict[str, set[int]] = {}
+    for r in reach:
+        if r["ip"]:
+            p = urlsplit(r["origin"])
+            ips.setdefault(r["ip"], set()).add(p.port or (443 if p.scheme == "https" else 80))
+    for ip, ports in pl["ips"].items():
+        ips.setdefault(ip, set()).update(ports)
+    ips = dict(list(ips.items())[:CAP])
+    own = set(pl["all_apexes"]) | {registrable(r["host"]) for r in reach if registrable(r["host"])}
     assoc: dict[str, list[str]] = {}
     assoc_probes: list[dict] = []
-    assoc_methods: list[str] = []
-    for ip, ports in pl["ips"].items():
-        ports = ports or [80, 443]
-        found, m = discover_associated(ip, pl["all_apexes"], ports)
-        assoc_methods += m
+    assoc_blocks: list[tuple[str, str]] = []
+    sni = (reach[0]["host"] if reach else "") or ""
+    for ip, known in ips.items():
+        found_ports, sweep_block = port_sweep(ip, set(MISSION_WEB_PORTS) | known)
+        assoc_blocks.append(sweep_block)
+        ports = sorted(set(found_ports) | known)
+        assoc_blocks.append(ptr_evidence(ip))
+        cands: list[str] = []
+        try:
+            rev = socket.gethostbyaddr(ip)
+            cands += [rev[0]] + list(rev[1])
+        except OSError:
+            pass
+        for p in ports:
+            names = cert_names(ip, p)
+            if names:
+                assoc_blocks.append(cert_evidence(ip, p, sni or ip))
+            cands += names
+        found = other_base_domains(cands, own)
         for base, hostnames in found.items():
-            assoc.setdefault(base, [])
-            assoc[base] = sorted(set(assoc[base]) | set(hostnames))
-            assoc_probes += probe_associated(ip, hostnames[0], ports)
-        assoc_methods.append("Host-header probe of %s on ports %s for %d associated base domain(s)"
-                             % (ip, ",".join(map(str, ports)), len(found)))
-    if not pl["ips"]:
-        notes.append("no target IPs recorded; associated-domain discovery skipped")
-    methods += assoc_methods
+            assoc[base] = sorted(set(assoc.get(base, [])) | set(hostnames))
+            probes = probe_associated(ip, hostnames[0], ports)
+            assoc_probes += probes
+            for pr in probes[:3]:
+                assoc_blocks.append(host_header_probe(ip, pr["domain"], pr["port"], pr["scheme"]))
     (folder / "associated-domains.json").write_text(json.dumps(
-        {"ips": list(pl["ips"]), "domains": assoc, "probes": assoc_probes}, indent=2))
-    s4 = wu.Step(
-        title="Research other base domains associated with the IP on any port",
-        purpose="Spec: find other base-domain URLs tied to the target IP on other ports, "
-                "noting the testing methods with screenshots.",
-        tools=["assay", "reverse DNS (PTR)", "TLS certificate SAN/CN", "HTTP Host-header probe"],
-        commands=assoc_methods or ["(no target IP recorded)"],
-        result=("%d other base domain(s): %s" % (len(assoc), ", ".join(assoc)))
-               if assoc else "No other base domains are associated with the target IP(s).",
-        artifacts=["associated-domains.json"])
-    assoc_lines = assoc_methods + [""] + ["%s  <- %s" % (b, ", ".join(n[:6])) for b, n in assoc.items()]
-    assoc_lines += ["%s %s:%d -> HTTP %s %s" % (r["domain"], r["scheme"], r["port"], r["status"],
-                                               r["title"]) for r in assoc_probes]
-    evidence(s4, "Associated base domain research", "PTR + TLS names + Host-header probes",
-             "\n".join(assoc_lines) or "no target IPs", "step4-assoc")
-    steps.append(s4)
+        {"ips": {k: sorted(v) for k, v in ips.items()}, "domains": assoc,
+         "probes": assoc_probes}, indent=2))
 
-    # Step 5 - landing pages (the target's own, then each other base domain)
-    s5 = wu.Step(
-        title="Capture landing pages of the target and other base domains",
-        purpose="Spec: screenshot the main landing page of any other base domain found.",
-        tools=["chromium (headless)"],
-        commands=["chromium --headless --screenshot --host-resolver-rules='MAP * ~NOTFOUND, "
-                  "EXCLUDE <host>' <url>"],
-        result="", artifacts=[])
-    if can_shoot:
-        for o in origins:
-            dest = folder / "screens" / ("main-%s.png" % slug(urlsplit(o).netloc))
-            ok = screenshot(o, dest)
-            s5.shots.append(wu.Shot("Target landing page %s" % o, dest if ok else None))
-            methods.append("screenshot of %s: %s" % (o, "ok" if ok else "failed"))
-        shot_domains = set()
-        for r in assoc_probes:
-            if r["domain"] in shot_domains:
-                continue
-            shot_domains.add(r["domain"])
-            url = "%s://%s:%d/" % (r["scheme"], r["domain"], r["port"])
-            dest = folder / "screens" / ("assoc-%s.png" % slug(r["domain"]))
-            ok = screenshot(url, dest, resolve_to=(r["domain"], r["ip"]))
-            s5.shots.append(wu.Shot("Landing page of other base domain %s (via %s)"
-                                    % (url, r["ip"]), dest if ok else None))
-            methods.append("screenshot of associated domain %s: %s" % (r["domain"], "ok" if ok else "failed"))
-    s5.result = "%d landing page(s) captured; %d other base domain(s) found." % (
-        sum(1 for sh in s5.shots if sh.path), len(assoc))
-    steps.append(s5)
-
-    # Step 6 - subdomains
+    # 6 (run before screenshots so all network steps finish first) -------
+    print("[mission] 6/6 subdomain enumeration")
+    apexes = sorted(own)[:CAP]
     names: list[str] = []
-    for apex in pl["apexes"]:
-        names += enum_subdomains(apex, [h["host"] for h in db["hosts"]])
+    sub_blocks: list[tuple[str, str]] = []
+    for apex in apexes:
+        got: list[str] = []
+        if tools.have("subfinder"):
+            argv = ["subfinder", "-d", apex, "-silent"]
+            text = run_cmd(argv, timeout=180)
+            got += text.splitlines()
+            sub_blocks.append((_sh(argv), text))
+        crt = enum_subdomains(apex, [h["host"] for h in db["hosts"]], subfinder=False)
+        sub_blocks.append(("curl -s 'https://crt.sh/?q=%%.%s&output=json'" % apex,
+                           "%d name(s) under %s from certificate transparency + scan" % (len(crt), apex)))
+        names += clean_names(got, apex) + crt
     names = sorted(set(names))
-    methods.append("subdomain enumeration (subfinder if installed, crt.sh, scan hosts) over %d domain(s): %d found"
-                   % (len(pl["apexes"]), len(names)))
     wrote = write_subdomains(names, folder)
-    s6 = wu.Step(
-        title="Enumerate subdomains",
-        purpose="Spec: attempt subdomain enumeration and attach the list if any are found.",
-        tools=(["subfinder"] if tools.have("subfinder") else []) + ["crt.sh (certificate transparency)"],
-        commands=["subfinder -d %s -silent" % a for a in pl["apexes"] if tools.have("subfinder")]
-        + ["https://crt.sh/?q=%%.%s&output=json" % a for a in pl["apexes"]],
-        result="%d subdomain(s) found across %s." % (len(names), ", ".join(pl["apexes"]) or "no domain"),
-        artifacts=["subdomains.txt"] if wrote else [])
-    evidence(s6, "Subdomain enumeration", "; ".join(s6.commands) or "n/a",
-             (folder / "subdomains.txt").read_text() if wrote else "no subdomains found",
-             "step6-subdomains")
+    if wrote:
+        sub_blocks.append(("cat subdomains.txt", (folder / "subdomains.txt").read_text()))
+
+    # 5. screenshots ------------------------------------------------------
+    print("[mission] 5/6 landing pages")
+    landing: list[tuple[str, str, Path | None, str]] = []   # caption, cmd, png, kind
+    if can_shoot:
+        for o in live:
+            dest = folder / "raw" / ("landing-%s.png" % slug(urlsplit(o).netloc))
+            ok = screenshot(o, dest)
+            landing.append(("Target landing page %s" % o,
+                            "chromium --headless --screenshot --host-resolver-rules='%s' %s"
+                            % (resolver_rules(o), o), dest if ok else None, "target"))
+        seen_dom: set[str] = set()
+        for r in assoc_probes:
+            if r["domain"] in seen_dom:
+                continue
+            seen_dom.add(r["domain"])
+            url = "%s://%s:%d/" % (r["scheme"], r["domain"], r["port"])
+            dest = folder / "raw" / ("landing-%s.png" % slug(r["domain"]))
+            ok = screenshot(url, dest, resolve_to=(r["domain"], r["ip"]))
+            landing.append(("Landing page of other base domain %s (served by %s)" % (url, r["ip"]),
+                            "chromium --headless --screenshot --host-resolver-rules='%s' %s"
+                            % (resolver_rules(url, (r["domain"], r["ip"])), url),
+                            dest if ok else None, "assoc"))
+
+    # verdict: the scan's own DB plus what the mission itself reached -----
+    reached_web = len(db["web"]) + len(live)
+    v = decide(db["findings"], len(db["hosts"]), reached_web, err, scanner_gaps(runs))
+    queue = wu.write_vuln_queue(folder, v.full_findings)
+
+    # steps + numbered evidence (each capture shows the command and its output)
+    def shot(step, caption, blocks, key, image=None):
+        if can_shoot:
+            step.shots.append(wu.evidence_shot(folder, caption, blocks, name=key, image=image))
+
+    steps = []
+    s1 = wu.Step(title="Confirmed the in-scope target answers",
+                 purpose="", tools=["curl"] if tools.have("curl") else ["assay"],
+                 commands=[c for c, _ in reach_blocks],
+                 result="%d of %d origin(s) reachable: %s" % (
+                     len(live), len(reach), ", ".join(live) or "none"))
+    shot(s1, "Reachability check", reach_blocks or [("(no in-scope origin)", "")], "s1-reach")
+    steps.append(s1)
+    s2 = wu.Step(title="Spidered the target with %s" % ("katana" if tool == "katana" else "the native spider"),
+                 purpose="", tools=[tool if tool == "katana" else "assay"],
+                 commands=[c for c, _ in spider_blocks],
+                 result="%d in-scope URL(s) found, each on the origin it started from; "
+                        "spider report attached (spider-report.txt)" % len(rows),
+                 artifacts=["spider-report.txt", "spider-report.json"])
+    shot(s2, "Spider (%s)" % tool, spider_blocks or [("(nothing reachable to spider)", "")], "s2-spider")
+    steps.append(s2)
+    scan_cmd = "assay scan " + _sh(full_args)
+    scan_blocks = [(scan_cmd, (folder / "scanner-report.txt").read_text()
+                    if (folder / "scanner-report.txt").exists() else "")]
+    for r in runs:
+        if r.get("tool") in ("nuclei",) and r.get("argv"):
+            try:
+                argv = json.loads(r["argv"]) if r["argv"].startswith("[") else r["argv"].split()
+            except ValueError:
+                argv = [r["argv"]]
+            scan_blocks.append((_sh(argv), "exit %s, %s" % (r.get("rc"), r.get("state"))))
+    scanners = sorted({r["tool"] for r in runs if r.get("tool") in ("nuclei", "ffuf", "sqlmap", "arjun")})
+    s3 = wu.Step(title="Ran the vulnerability scanner (assay%s) seeded with the spider's URLs"
+                       % (", " + ", ".join(scanners) if scanners else ""),
+                 purpose="", tools=["assay"] + scanners, commands=[scan_cmd],
+                 result="%d finding(s) in the scan's report (%s); scanner report attached "
+                        "(scanner-report.txt, report.html)" % (
+                            len(db["findings"]),
+                            ", ".join("%d %s" % (sum(f.get("triage") == t for f in db["findings"]), t)
+                                      for t in ("CHASE", "LOOK", "NOTE"))),
+                 artifacts=scanner_files + ["report.html"])
+    shot(s3, "Vulnerability scan", scan_blocks, "s3-scan")
+    steps.append(s3)
+    s4 = wu.Step(title="Checked the target IP(s) %s on other ports for other base domains "
+                       "(port sweep, reverse DNS, TLS certificate names, Host-header requests)"
+                       % ", ".join(ips) if ips else "Checked for other base domains (no target IP resolved)",
+                 purpose="", tools=[t for t in ("nmap", "dig", "openssl", "curl") if tools.have(t)] or ["assay"],
+                 commands=[c for c, _ in assoc_blocks],
+                 result=("%d other base domain(s): %s" % (len(assoc), ", ".join(assoc)))
+                 if assoc else "no other base domains are served from the target IP",
+                 artifacts=["associated-domains.json"])
+    shot(s4, "Other base domains on the target IP", assoc_blocks or [("(no IP)", "")], "s4-assoc")
+    steps.append(s4)
+    s5 = wu.Step(title="Captured landing pages of the target%s"
+                       % (" and each other base domain" if assoc else ""),
+                 purpose="", tools=["chromium (headless)"], commands=[c for _, c, _, _ in landing],
+                 result="%d landing page(s) captured" % sum(1 for x in landing if x[2]))
+    for i, (cap, cmd, png, _kind) in enumerate(landing):
+        if png is not None:
+            shot(s5, cap, [(cmd, "screenshot saved: %s" % png.name)], "s5-landing-%d" % i, image=png)
+        else:
+            s5.shots.append(wu.Shot(cap, None))
+    steps.append(s5)
+    s6 = wu.Step(title="Enumerated subdomains of %s" % (", ".join(apexes) or "the target"),
+                 purpose="", tools=(["subfinder"] if tools.have("subfinder") else []) + ["crt.sh"],
+                 commands=[c for c, _ in sub_blocks],
+                 result=("%d subdomain(s) found; list attached (subdomains.txt)" % len(names))
+                 if wrote else "no subdomains found",
+                 artifacts=["subdomains.txt"] if wrote else [])
+    shot(s6, "Subdomain enumeration", sub_blocks or [("(no domain)", "")], "s6-subdomains")
     steps.append(s6)
 
-    # Conclusion
-    v = decide(db["findings"], len(db["hosts"]), len(db["web"]), err, scanner_gaps(runs))
-    queue = wu.write_vuln_queue(folder, v.full_findings)
-    target = ", ".join(db["run_targets"][:5]) + (" ..." if len(db["run_targets"]) > 5 else "")
-    numbered = wu.number_screens(folder, steps)
+    wu.number_screens(folder, steps)
     attachments = [n for n in ("spider-report.txt", "spider-report.json", "scanner-report.txt",
                                "scanner-report.json", "report.html", "subdomains.txt",
                                "associated-domains.json", "vuln-queue.md", "activity.log")
                    if (folder / n).exists()]
-    write_conclusion(folder / "conclusion.md", target or codename, v, ", ".join(pl["ips"]),
-                     assoc, assoc_probes, methods,
-                     attachments + ["screens/" + sh.final.name for sh in numbered if sh.final],
-                     notes)
-    attachments.append("conclusion.md")
-    used = {"assay": wu.tool_version("assay")}
-    for st in steps:
-        for t in st.tools:
-            if t in used:
-                continue
-            exe = t.split()[0]
-            if exe == "chromium":
-                used[t] = wu.tool_version("chromium") or "headless"
-            elif tools.have(exe):
-                used[t] = wu.tool_version(exe) or "installed"
-            else:
-                used[t] = "built into assay" if exe != "crt.sh" else "public CT log service"
+    used: list[tuple[str, str]] = [("assay", wu.tool_version("assay"))]
+    for t in ("curl", "katana", "nuclei", "nmap", "dig", "openssl", "subfinder"):
+        if any(t in st.tools for st in steps) and tools.have(t):
+            used.append((t, wu.tool_version(t)))
+    if can_shoot:
+        used.append(("chromium (headless)", wu.tool_version("chromium")))
+    used.append(("crt.sh (certificate transparency)", ""))
+    summary = (
+        "Confirmed %s answers, spidered it (%d URLs), ran the vulnerability scanner "
+        "seeded with those URLs (%d findings recorded), checked the target IP%s on "
+        "%d web port(s) for other base domains (%d found), captured landing pages, "
+        "and enumerated subdomains (%d found)." % (
+            ", ".join(live) or "the target", len(rows), len(db["findings"]),
+            "s " + ", ".join(ips) if len(ips) > 1 else (" " + next(iter(ips)) if ips else ""),
+            len(MISSION_WEB_PORTS), len(assoc), len(names)))
     if queue is None and v.full_findings:
         notes.append("vuln queue file could not be written")
+    write_conclusion(folder / "conclusion.md", ", ".join(live) or codename, v,
+                     ", ".join(ips), assoc, assoc_probes,
+                     [c for st in steps for c in st.commands], attachments, notes)
+    attachments.append("conclusion.md")
     md, html_path = wu.write_writeup(
-        folder, codename=codename, target=target or codename, ips=list(pl["ips"]), verdict=v,
-        steps=steps, tools_used=used, attachments=attachments, notes=notes,
-        started=started, finished=_now())
+        folder, codename=codename, assets=scope_assets(sc, live or [r["origin"] for r in reach]),
+        verdict=v, steps=steps, tools_used=used, summary=summary, attachments=attachments,
+        notes=notes, started=started, finished=_now())
     dest = out / ("mission-%s.zip" % codename)
     added = bundle(folder, dest)
     print("[mission] %s - write-up: %s" % (v.result, html_path))
