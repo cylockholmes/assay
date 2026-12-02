@@ -353,3 +353,45 @@ class InventoryPersistTests(unittest.TestCase):
         Engine._persist_inventory(eng)
         self.assertEqual(saved["hosts"], [("app.example.com", "192.0.2.10")])
         self.assertEqual(saved["web"], ["http://app.example.com:8080/"])
+
+
+class CodenamePromptTests(unittest.TestCase):
+    """The mission asks for the codename first, before reachability or the
+    spider, and hands the answer to the scan as -n."""
+
+    def _run(self, argv, answer="lab-op", tty=True):
+        seen = {}
+
+        def fake_mission(scan_args, out, name, screens, skip):
+            seen.update(scan_args=scan_args, name=name)
+            return mission.Verdict(result="PASS")
+
+        with mock.patch.object(mission, "mission", side_effect=fake_mission), \
+             mock.patch("sys.stdin.isatty", return_value=tty), \
+             mock.patch("sys.stdout.isatty", return_value=tty), \
+             mock.patch("assay.cli._ask_codename", return_value=answer) as ask:
+            mission.main(argv)
+        return seen, ask
+
+    def test_asks_when_no_codename_given(self):
+        seen, ask = self._run(["app.example.com"])
+        ask.assert_called_once()
+        self.assertEqual(seen["name"], "lab-op")
+        self.assertEqual(seen["scan_args"][-2:], ["-n", "lab-op"])
+
+    def test_flag_skips_the_question(self):
+        seen, ask = self._run(["app.example.com", "-n", "given"])
+        ask.assert_not_called()
+        self.assertEqual(seen["name"], "given")
+
+    def test_no_terminal_or_quiet_skips_the_question(self):
+        for argv, tty in ((["app.example.com"], False), (["app.example.com", "-q"], True)):
+            seen, ask = self._run(argv, tty=tty)
+            ask.assert_not_called()
+            self.assertEqual(seen["name"], "")
+            self.assertNotIn("-n", seen["scan_args"])
+
+    def test_enter_keeps_the_derived_name(self):
+        seen, _ = self._run(["app.example.com"], answer="")
+        self.assertEqual(seen["name"], "")
+        self.assertNotIn("-n", seen["scan_args"])

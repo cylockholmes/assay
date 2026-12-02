@@ -685,6 +685,21 @@ def split_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     return ns, scan_args
 
 
+def ask_codename(scan_args: list[str]) -> str:
+    """Ask for the engagement codename before anything runs, as `assay scan`
+    does. The mission's reachability check and spider come before the scan, so
+    leaving the question to the scan would hold it back until they finish.
+
+    Returns "" with no terminal, or with --quiet, which keeps the scan's own
+    target-derived folder name."""
+    if any(a in ("-q", "--quiet") for a in scan_args):
+        return ""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return ""
+    from assay import cli
+    return cli._ask_codename(scan_scope(scan_args).targets)
+
+
 def find_folder(out: Path, name: str) -> Path | None:
     """The engagement folder the scan wrote: <out>/<name>, or, when the operator
     answered the codename prompt, the most recently updated one."""
@@ -1186,6 +1201,10 @@ def main(argv: list[str] | None = None) -> int:
         print(__doc__)
         return 0
     ns, scan_args = split_args(argv)
+    if not ns.name:
+        ns.name = ask_codename(scan_args)
+        if ns.name:
+            scan_args += ["-n", ns.name]
     v = mission(scan_args, Path(ns.out), ns.name, not ns.no_screens, ns.skip_scan)
     return 0 if v.passed else 2
 

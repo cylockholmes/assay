@@ -17,6 +17,12 @@ Add notes under **Unreleased** as you work, then run
 
 ## Unreleased
 
+## [1.1.1] - 2026-12-02
+
+### Fixed
+
+- Mission mode asks for the engagement codename again, first, before the reachability check and spider run. `-n/--codename` still skips the question.
+
 ## [1.1] - 2026-12-02
 
 ### Added
