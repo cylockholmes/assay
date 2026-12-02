@@ -113,7 +113,7 @@ def _write(tmp_path, v, landing=False, atts=None):
 def test_pass_conclusion(tmp_path, fake_shot):
     md, ht = _write(tmp_path, verdict())
     t = md.read_text()
-    assert "# SRT Mission Write-up — OWL" in t
+    assert "# Mission Write-up — OWL" in t
     assert "**PASS**" in t
     assert "No site or result in this mission is a possible finding or liability" in t
     assert "Vuln queue" not in t.split("## Conclusion")[1].split("## Attachments")[0]

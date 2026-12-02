@@ -562,7 +562,7 @@ the stage regardless. `--ai-followup-limit` (25) and `--ai-followup-timeout`
 assay scan <targets>    run a scan (hosts, CIDRs, URLs, or a file)
 assay scan --mission    mission mode (same as `assay mission <scan args>`): scan,
                         spider, other base domains on the IP, subdomains,
-                        screenshots, PASS/FAIL and a numbered SRT write-up
+                        screenshots, PASS/FAIL and a numbered mission write-up
 assay doctor            tools, WSL networking, resources
 assay report            rebuild the HTML report from a previous run
 assay show <n>          print finding #n in full, with evidence

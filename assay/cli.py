@@ -232,7 +232,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--mission", action="store_true",
                    help="mission mode: after the scan, spider, research other base "
                         "domains on the IP, enumerate subdomains, screenshot, and "
-                        "write the numbered SRT mission write-up + PASS/FAIL "
+                        "write the numbered mission write-up + PASS/FAIL "
                         "(same as `assay mission ...`)")
     s.add_argument("--no-report", action="store_true")
     s.add_argument("--no-live", action="store_true",
