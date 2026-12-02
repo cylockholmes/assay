@@ -88,7 +88,7 @@ class Verdict:
 
 
 def decide(findings: Iterable[dict], inventory_hosts: int, web_endpoints: int,
-           scan_error: str = "") -> Verdict:
+           scan_error: str = "", gaps: Iterable[str] = ()) -> Verdict:
     """findings: dicts with title/triage/status/severity/confidence/module/tags."""
     v = Verdict()
     seen: set[str] = set()
@@ -124,6 +124,8 @@ def decide(findings: Iterable[dict], inventory_hosts: int, web_endpoints: int,
             v.full_findings.append(f)
     if scan_error:
         fail("scan did not complete cleanly: %s" % scan_error)
+    for g in gaps:
+        fail("scan gap: %s" % g)
     if inventory_hosts == 0 and web_endpoints == 0:
         fail("scan gap: no hosts or web endpoints were reached, so a clean "
              "result cannot be trusted")
@@ -221,6 +223,27 @@ def plan(db: dict) -> dict:
         if h.get("ip"):
             ips.setdefault(h["ip"], [])
             ips[h["ip"]] = sorted(set(ips[h["ip"]]) | set(open_ports([h])))
+    # The hosts table is only filled by the port-scan stages; a URL target or
+    # a web-only run leaves it empty, which silently skipped the whole
+    # associated-domain step. Resolve the in-scope web hosts instead.
+    web_ports: dict[str, set[int]] = {}
+    for w in db["web"]:
+        p = urlsplit(w.get("url") or "")
+        if p.hostname:
+            web_ports.setdefault(p.hostname, set()).add(
+                p.port or (443 if p.scheme == "https" else 80))
+    for o in origins:
+        p = urlsplit(o)
+        if p.hostname:
+            web_ports.setdefault(p.hostname, set()).add(
+                p.port or (443 if p.scheme == "https" else 80))
+    for hostname, ports in web_ports.items():
+        ip = hostname if _IPV4.match(hostname) else ""
+        if not ip:
+            known = [h.get("ip") for h in db["hosts"] if h.get("host") == hostname and h.get("ip")]
+            ip = known[0] if known else (resolve(hostname) if not ips else "")
+        if ip:
+            ips[ip] = sorted(set(ips.get(ip, [])) | ports)
     return {"origins": origins[:CAP], "apexes": apexes[:CAP],
             "ips": dict(list(ips.items())[:CAP]), "all_apexes": set(apexes)}
 
@@ -350,7 +373,8 @@ def native_spider(start: str, max_pages: int = 150, max_depth: int = 3,
         for raw in p.urls:
             nxt = urljoin(url, raw.split("#")[0])
             u = urlsplit(nxt)
-            if (u.scheme in ("http", "https") and u.hostname == host and nxt not in seen
+            if (u.scheme in ("http", "https") and tools.url_in_origins(nxt, [start])
+                    and nxt not in seen
                     and not (avoid is not None and avoid(nxt))):
                 seen.add(nxt)
                 queue.append((nxt, depth + 1, url))
@@ -371,11 +395,11 @@ def katana_spider(start: str, timeout: int = 180, ctx: ScanScope | None = None) 
     objs = tools.katana_crawl([start], depth=3, tune=ctx.tune, max_urls=2000,
                               timeout=float(timeout), headers=ctx.headers,
                               avoid=ctx.katana_avoid, scope_hosts=[host],
-                              allow_host=ctx.allows)
+                              allow_host=ctx.allows, same_origin=True)
     rows, seen = [], set()
     for o in objs:
         u = (o.get("request") or {}).get("endpoint") or o.get("endpoint") or ""
-        if not u or u in seen or not tools.url_in_hosts(u, [host]):
+        if not u or u in seen or not tools.url_in_origins(u, [start]):
             continue
         seen.add(u)
         rows.append({"url": u, "status": (o.get("response") or {}).get("status_code"),
@@ -705,6 +729,22 @@ def load_tool_runs(db_path: Path) -> list[dict]:
         con.close()
 
 
+SCANNERS = ("nuclei",)
+
+
+def scanner_gaps(runs: list[dict]) -> list[str]:
+    """A vulnerability scanner that ran and broke is a mission the spec says
+    was not done: nuclei with no templates logs one line and returns no
+    findings, which otherwise reads exactly like a clean result."""
+    out = []
+    for tool in SCANNERS:
+        mine = [r for r in runs if r.get("tool") == tool]
+        if mine and all((r.get("state") or "") == "broke" for r in mine):
+            out.append("vulnerability scanner %s did not run (every %s run broke - "
+                       "on Kali: nuclei -update-templates, then re-run)" % (tool, tool))
+    return out
+
+
 def _excerpt(lines: list[str], limit: int = 60) -> str:
     more = len(lines) - limit
     return "\n".join(lines[:limit]) + ("\n... %d more" % more if more > 0 else "")
@@ -772,8 +812,9 @@ def mission(scan_args: list[str], out: Path, name: str = "", screens: bool = Tru
         got = katana_spider(o, ctx=sc)
         if got:
             tool = "katana"
-            spider_cmds.append("katana -u %s -d 3 -fs fqdn -cs '%s' -jsonl"
-                               % (o, tools.katana_scope_regex([urlsplit(o).hostname or ""])))
+            rx = tools.katana_origin_regex([o])
+            spider_cmds.append("katana -u %s -d 3 -fs fqdn -cs '%s' -mr '%s' -kf all -jsonl"
+                               % (o, rx, rx))
         else:
             got = native_spider(o, allow=sc.allows, avoid=sc.avoids)
             spider_cmds.append("native same-host link walk from %s (depth 3, 150 pages)" % o)
@@ -899,7 +940,7 @@ def mission(scan_args: list[str], out: Path, name: str = "", screens: bool = Tru
     steps.append(s6)
 
     # Conclusion
-    v = decide(db["findings"], len(db["hosts"]), len(db["web"]), err)
+    v = decide(db["findings"], len(db["hosts"]), len(db["web"]), err, scanner_gaps(runs))
     queue = wu.write_vuln_queue(folder, v.full_findings)
     target = ", ".join(db["run_targets"][:5]) + (" ..." if len(db["run_targets"]) > 5 else "")
     numbered = wu.number_screens(folder, steps)

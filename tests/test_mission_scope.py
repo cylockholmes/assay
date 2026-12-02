@@ -105,6 +105,64 @@ class ScreenshotScopeTests(unittest.TestCase):
                          "MAP o.test 1.2.3.4, MAP * ~NOTFOUND")
 
 
+class OriginScopeTests(unittest.TestCase):
+    def test_origin_regex_pins_the_port(self):
+        rx = re.compile(tools.katana_origin_regex(["http://app.example.com:8080/"]))
+        self.assertTrue(rx.search("http://app.example.com:8080/a"))
+        self.assertFalse(rx.search("http://app.example.com:8081/other-port"))
+        self.assertFalse(rx.search("https://app.example.com:8443/tls"))
+        self.assertFalse(rx.search("http://app.example.com/"))
+
+    def test_default_port_may_be_omitted(self):
+        rx = re.compile(tools.katana_origin_regex(["https://app.example.com/"]))
+        self.assertTrue(rx.search("https://app.example.com/x"))
+        self.assertTrue(rx.search("https://app.example.com:443/x"))
+        self.assertFalse(rx.search("http://app.example.com/x"))
+
+    def test_mission_spider_stays_on_the_origin(self):
+        seen = {}
+
+        def fake_crawl(urls, depth, tune, max_urls, **kw):
+            seen.update(kw)
+            return [{"request": {"endpoint": "http://app.example.com:8080/a"}},
+                    {"request": {"endpoint": "http://app.example.com:8081/other-port"}}]
+
+        with mock.patch.object(tools, "have", lambda n: True), \
+                mock.patch.object(tools, "katana_crawl", fake_crawl):
+            rows = mission.katana_spider("http://app.example.com:8080/")
+        self.assertTrue(seen["same_origin"])
+        self.assertEqual([r["url"] for r in rows], ["http://app.example.com:8080/a"])
+
+    def test_crawl_passes_match_regex(self):
+        seen = {}
+
+        def fake(cmd, timeout=900.0, ledger=True):
+            seen["cmd"] = cmd
+            return iter(())
+        with mock.patch.object(tools, "stream_json", fake):
+            tools.katana_crawl(["http://a.example.com:8080/"], 2, {}, 10, same_origin=True)
+        cmd = seen["cmd"]
+        self.assertEqual(cmd[cmd.index("-mr") + 1], cmd[cmd.index("-cs") + 1])
+        self.assertIn(":8080", cmd[cmd.index("-cs") + 1])
+
+
+class GapTests(unittest.TestCase):
+    def test_broken_nuclei_fails_the_mission(self):
+        gaps = mission.scanner_gaps([{"tool": "nuclei", "state": "broke"}])
+        v = mission.decide([], 1, 1, gaps=gaps)
+        self.assertFalse(v.passed)
+        self.assertIn("nuclei", v.reasons[0])
+
+    def test_nuclei_ok_is_no_gap(self):
+        self.assertEqual(mission.scanner_gaps([{"tool": "nuclei", "state": "ok"}]), [])
+
+    def test_ips_resolved_from_web_when_hosts_table_empty(self):
+        db = {"web": [{"url": "http://app.example.com:8080/"}], "hosts": [],
+              "run_targets": ["app.example.com"], "findings": []}
+        with mock.patch.object(mission, "resolve", lambda n: "192.0.2.2"):
+            self.assertEqual(mission.plan(db)["ips"], {"192.0.2.2": [8080]})
+
+
 class SwitchTests(unittest.TestCase):
     def test_scan_mission_switch_dispatches(self):
         with mock.patch.object(mission, "main", return_value=0) as m:

@@ -1845,7 +1845,43 @@ def katana_scope_regex(hosts: Sequence[str]) -> str | None:
     if not names:
         return None
     alt = "|".join(re.escape("[%s]" % h if ":" in h else h) for h in names)
-    return r"(?i)^https?://(?:%s)(?::\d+)?(?:[/?#]|$)" % alt
+    return r"(?i)^https?://(?:%s)(?::\d+)?(?:/|\?|$)" % alt
+
+
+def _origin_of(url: str) -> tuple[str, str, int] | None:
+    """(scheme, host, port) with the default port filled in."""
+    try:
+        parts = urlsplit(url if "://" in url else "http://" + url)
+        host = (parts.hostname or "").lower().rstrip(".")
+        if parts.scheme not in ("http", "https") or not host:
+            return None
+        return parts.scheme, host, parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return None
+
+
+def katana_origin_regex(urls: Sequence[str]) -> str | None:
+    """A katana -cs regex for exactly these origins: scheme, host AND port.
+
+    The host-only form still let katana follow absolute links to the same
+    host on other ports (reproduced against a lab: :8081 and :8443 pages
+    were fetched from a crawl started on :8080)."""
+    alts = []
+    for o in dict.fromkeys(filter(None, (_origin_of(u) for u in urls))):
+        scheme, host, port = o
+        h = re.escape("[%s]" % host if ":" in host else host)
+        default = port == (443 if scheme == "https" else 80)
+        alts.append("%s://%s%s" % (scheme, h, "(?::%d)?" % port if default else ":%d" % port))
+    if not alts:
+        return None
+    # No "#" and no character class: katana's -mr flag parser cuts a value
+    # at "#" (reproduced: "(?:[/?#]|$)" matched nothing at all).
+    return r"(?i)^(?:%s)(?:/|\?|$)" % "|".join(alts)
+
+
+def url_in_origins(url: str, urls: Sequence[str]) -> bool:
+    o = _origin_of(url)
+    return o is not None and o in {_origin_of(u) for u in urls}
 
 
 def _host_of(url: str) -> str:
@@ -1867,7 +1903,7 @@ def katana_crawl(urls: list[str], depth: int, tune: dict, max_urls: int,
                  headers: dict[str, str] | None = None,
                  avoid: str | None = None,
                  scope_hosts: Sequence[str] | None = None,
-                 allow_host=None) -> list[dict]:
+                 allow_host=None, same_origin: bool = False) -> list[dict]:
     """`avoid` is a regex of URLs the crawler must never follow (-cos).
 
     The crawl is held to `scope_hosts` (default: the start URLs' own hosts)
@@ -1881,7 +1917,8 @@ def katana_crawl(urls: list[str], depth: int, tune: dict, max_urls: int,
         scope_hosts = [_host_of(u) for u in urls]
     if allow_host is not None:
         scope_hosts = [h for h in scope_hosts if allow_host(h)]
-    scope_rx = katana_scope_regex(scope_hosts)
+    scope_rx = (katana_origin_regex(urls) if same_origin
+                else katana_scope_regex(scope_hosts))
     if not urls or scope_rx is None:
         return []
     # Flat 600s was the same bug already fixed for nmap, naabu and httpx
@@ -1920,6 +1957,9 @@ def katana_crawl(urls: list[str], depth: int, tune: dict, max_urls: int,
         # scope, so its exact host is the widest crawl that provably is too.
         "-fs", "fqdn",
         "-cs", scope_rx,
+        # -cs stops the requests; -mr stops katana also printing the
+        # off-scope links it saw but never fetched.
+        "-mr", scope_rx,
         # Hard stops so one large site cannot turn a crawl into an
         # open-ended spider: wall-clock per run, and nothing huge downloaded.
         "-ct", "%ds" % int(max(60, timeout)),
@@ -1933,6 +1973,8 @@ def katana_crawl(urls: list[str], depth: int, tune: dict, max_urls: int,
         for obj in stream_json(cmd + ["-list", path], timeout=timeout):
             u = (obj.get("request") or {}).get("endpoint") or obj.get("endpoint") or ""
             if not url_in_hosts(u, scope_hosts):
+                continue
+            if same_origin and not url_in_origins(u, urls):
                 continue
             out.append(obj)
             if len(out) >= max_urls:
