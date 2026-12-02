@@ -1368,7 +1368,8 @@ class Engine:
             results = tools.katana_crawl(starts, depth=2, tune=self.tune,
                                          max_urls=cap * max(1, len(targets)),
                                          headers=self.cfg.tool_headers(),
-                                         avoid=self._katana_avoid())
+                                         avoid=self._katana_avoid(),
+                                         allow_host=self.cfg.scope.allows)
             n = 0
             for obj in results:
                 u = (obj.get("request") or {}).get("endpoint") or obj.get("endpoint")
