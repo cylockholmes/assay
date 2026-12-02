@@ -92,7 +92,11 @@ NETWORK_DETECTORS: list[tuple[str, Pattern]] = [
     # Hostnames last: by now URLs have had their credentials stripped, and
     # anything left that looks like a FQDN is either client infrastructure or
     # on the allow list.
-    ("HOST", _rx(r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    # The lookbehind stops a match starting mid-name (right after "x."): a
+    # failed start already scanned that whole dotted run, so restarting at
+    # every label made a long "a.a.a...!" quadratic (0.29s on a CI runner
+    # for 4 KB, over the RegexBudgetTests limit).
+    ("HOST", _rx(r"(?<![A-Za-z0-9]\.)\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
                  r"[A-Za-z]{2,24}\b")),
 
     # -- opaque identifiers that may encode tenancy -------------------------
