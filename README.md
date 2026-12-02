@@ -560,6 +560,9 @@ the stage regardless. `--ai-followup-limit` (25) and `--ai-followup-timeout`
 
 ```
 assay scan <targets>    run a scan (hosts, CIDRs, URLs, or a file)
+assay scan --mission    mission mode (same as `assay mission <scan args>`): scan,
+                        spider, other base domains on the IP, subdomains,
+                        screenshots, PASS/FAIL and a numbered SRT write-up
 assay doctor            tools, WSL networking, resources
 assay report            rebuild the HTML report from a previous run
 assay show <n>          print finding #n in full, with evidence
@@ -571,6 +574,28 @@ assay replay <capture>  replay a Burp/HAR capture with credentials stripped
 assay submit [n]        generate a submission draft (category, CVSS, repro)
 assay modules           list detection modules
 ```
+
+### Mission mode
+
+`assay scan <targets> --mission` (or `assay mission <targets>`) takes every
+`assay scan` argument and, after the scan, writes `mission-writeup.html/.md`
+into the engagement folder plus `mission-<codename>.zip`:
+
+1. Live web origins and services on the target
+2. Spider (katana pinned to each origin's scheme, host and port; native
+   fallback) - `spider-report.txt/.json`
+3. Vulnerability scanner - `scanner-report.txt/.json` and `report.html`
+4. Other base domains on the target IP(s), any port (PTR, TLS names,
+   Host-header probes to the in-scope IP) - `associated-domains.json`
+5. Landing-page screenshots of the target and every other base domain
+6. Subdomain enumeration (subfinder, crt.sh) - `subdomains.txt` when found
+
+Every step lists its tools and exact commands, and every screenshot is
+numbered (`screens/01-...png`). The mission passes unless a possible finding
+or liability is returned; full findings go to `vuln-queue.md` for the Vuln
+queue, and a broken vulnerability scanner (e.g. nuclei with no templates)
+fails the mission rather than reading as clean. Screenshots cannot resolve
+third-party hosts, so a landing page never pulls in off-scope requests.
 
 ## Coverage
 
