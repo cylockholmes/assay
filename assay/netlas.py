@@ -162,7 +162,7 @@ def prompt_for_key(console=None) -> bool:
         "discovery much faster. Target hostnames/IPs are sent to Netlas to look "
         "them up. Leave blank to skip: naabu then sweeps every host itself.[/dim]")
     try:
-        key = getpass.getpass("  Netlas API key (input hidden, Enter to skip): ").strip()
+        key = getpass.getpass("  Netlas API key (input hidden) [default: skip]: ").strip()
     except (EOFError, KeyboardInterrupt):
         return False
     if not key:
