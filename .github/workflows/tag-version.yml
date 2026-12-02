@@ -1,0 +1,49 @@
+# Tags each new version on main. When a merge raises __version__ in
+# assay/__init__.py, this creates the annotated tag v<version> on that commit,
+# with the version's CHANGELOG.md section as the tag message. A push that
+# leaves the version alone (its tag already exists) does nothing.
+#
+# Publishing to PyPI stays a deliberate step: create a GitHub release from the
+# tag and python-publish.yml takes it from there.
+
+name: Tag version
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - assay/__init__.py
+
+permissions:
+  contents: write  # to push the tag
+
+concurrency:
+  group: tag-version
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Tag v<version> if it is new
+        run: |
+          version="$(python dev/release.py current)"
+          tag="v$version"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "$tag already exists; nothing to do"
+            exit 0
+          fi
+          { echo "assay $version"; echo; python dev/release.py notes "$version" || true; } > /tmp/tag-msg.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898341+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -F /tmp/tag-msg.txt "$GITHUB_SHA"
+          git push origin "$tag"
+          echo "Tagged $GITHUB_SHA as $tag" >> "$GITHUB_STEP_SUMMARY"
