@@ -10,13 +10,23 @@
 # secret store holds it encrypted.
 set -euo pipefail
 
-GNUPGHOME="$(mktemp -d)"
+command -v gpg >/dev/null || { echo "gpg not found (macOS: brew install gnupg)" >&2; exit 1; }
+if [ -t 1 ]; then
+  echo "refusing to print a private key to the terminal; pipe it, e.g." >&2
+  echo "  dev/apt-keygen.sh | gh secret set APT_GPG_PRIVATE_KEY --repo cylockholmes/assay" >&2
+  exit 1
+fi
+
+# A short path: gpg-agent sockets break on macOS's long $TMPDIR paths.
+GNUPGHOME="$(mktemp -d /tmp/assay-gpg.XXXXXX)"
 export GNUPGHOME
 trap 'gpgconf --kill gpg-agent >/dev/null 2>&1 || true; rm -rf "$GNUPGHOME"' EXIT
 
-gpg --batch --quiet --passphrase '' --quick-generate-key \
+gpg --batch --quiet --pinentry-mode loopback --passphrase '' --quick-generate-key \
   "assay apt repository" ed25519 sign never >&2
 
 fpr="$(gpg --list-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')"
 echo "created signing key $fpr" >&2
-gpg --batch --armor --export-secret-keys "$fpr"
+key="$(gpg --batch --armor --export-secret-keys "$fpr")"
+[ -n "$key" ] || { echo "exporting the key failed" >&2; exit 1; }
+printf '%s\n' "$key"

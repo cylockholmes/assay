@@ -56,8 +56,12 @@ One-time setup (repository owner):
    is piped straight into the secret and never written to disk:
 
    ```bash
+   cd "$(git rev-parse --show-toplevel)"   # run from the repo root
    dev/apt-keygen.sh | gh secret set APT_GPG_PRIVATE_KEY --repo cylockholmes/assay
    ```
+
+   Needs `gpg` (macOS: `brew install gnupg`). Check the secret is not empty:
+   `gh secret list --repo cylockholmes/assay` shows its update time.
 
 2. Run the workflow once so `gh-pages` exists: Actions > Release deb > Run
    workflow, with the latest `v*` tag as the ref.
