@@ -1,0 +1,9 @@
+#!/usr/bin/make -f
+export PYBUILD_NAME=assay
+
+%:
+	dh $@ --with python3 --buildsystem=pybuild
+
+# The test suite runs in CI against the source tree (python -m pytest tests/);
+# the package build only has to produce a working install.
+override_dh_auto_test:
