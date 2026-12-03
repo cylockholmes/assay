@@ -1,0 +1,8 @@
+Origin: assay
+Label: assay
+Codename: stable
+Suite: stable
+Architectures: amd64 arm64 armhf i386
+Components: main
+Description: assay apt repository
+SignWith: yes

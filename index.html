@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>assay apt repository</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 16px}pre{overflow-x:auto;padding:.75rem;background:#8881}</style>
+<h1>assay apt repository</h1>
+<p>Signed apt repository for <a href="https://github.com/cylockholmes/assay">assay</a>. Debian-family Linux, including Kali and WSL.</p>
+<pre>curl -fsSL https://cylockholmes.github.io/assay/assay-archive-keyring.gpg \
+  | sudo tee /usr/share/keyrings/assay-archive-keyring.gpg &gt;/dev/null
+echo "deb [signed-by=/usr/share/keyrings/assay-archive-keyring.gpg] https://cylockholmes.github.io/assay stable main" \
+  | sudo tee /etc/apt/sources.list.d/assay.list
+sudo apt update &amp;&amp; sudo apt install assay</pre>

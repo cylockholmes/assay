@@ -1,0 +1,6 @@
+Archive: stable
+Component: main
+Origin: assay
+Label: assay
+Architecture: i386
+Description: assay apt repository

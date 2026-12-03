@@ -1,0 +1,6 @@
+Archive: stable
+Component: main
+Origin: assay
+Label: assay
+Architecture: arm64
+Description: assay apt repository

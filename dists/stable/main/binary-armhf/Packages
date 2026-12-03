@@ -1,0 +1,27 @@
+Package: assay
+Version: 1.2.1.2
+Architecture: all
+Maintainer: Joshua Krizek <59066407+cylockholmes@users.noreply.github.com>
+Installed-Size: 1445
+Depends: python3-requests, python3-rich, python3-urllib3, python3-yaml, python3:any, python3 (>= 3.11)
+Recommends: curl, jq, nmap
+Suggests: python3-anthropic
+Homepage: https://github.com/cylockholmes/assay
+Priority: optional
+Section: net
+Filename: pool/main/a/assay/assay_1.2.1.2_all.deb
+Size: 330096
+SHA256: 87c2be8ed3c5a739c92af3da6ff862587027c32b3f449e357c22ab1629c05fff
+SHA1: 2e0de4cb1b1dd19d006908048a4ca807e03bce8b
+MD5sum: a17cbd9704fc961cb82d3760fcca0058
+Description: signal-first recon and triage for authorized offensive testing
+ assay points at hosts and web targets and answers one question fast: what
+ here is worth an hour of your time? It orchestrates nmap, the ProjectDiscovery
+ suite and other scanners, triages what they find, and writes a report.
+ .
+ The external scanners are not hard dependencies. Run "assay doctor" to see
+ what is installed and "assay install" to fetch what is missing.
+ .
+ For authorized testing only: point it at systems you have written
+ permission to test.
+
