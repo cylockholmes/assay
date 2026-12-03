@@ -575,11 +575,24 @@ assay submit [n]        generate a submission draft (category, CVSS, repro)
 assay modules           list detection modules
 ```
 
+### Start-menu questions
+
+On an interactive terminal, `assay scan` asks its start-menu questions first:
+the codename, then each scan option (profile, expansion, passive lookups, UDP,
+deep ports, AI triage and the API-key prompts). Every question ends with its
+default, like `[default: yes]`, and **Enter accepts it**. A flag you already
+passed is not asked again. With `--quiet`, `--no-prompt` or no terminal
+(scripts, cron, CI) nothing is asked and the defaults apply.
+
 ### Mission mode
 
 `assay scan <targets> --mission` (or `assay mission <targets>`) takes every
 `assay scan` argument (hosts, URLs, a target file, a Burp scope export) and
-runs its own flow, in this order:
+runs its own flow. It asks every question up front (codename, landing-page
+screenshots, then the scan's start menu, each with its `[default: X]`) and
+passes the answers to the scan as flags, so nothing is asked once it is
+running. `-n/--codename`, other flags, `--quiet`, `--no-prompt` and a missing
+terminal skip the questions. The order of the run:
 
 1. Reachability - each in-scope origin is checked (`curl -skI`)
 2. Spider - katana pinned to each origin's scheme, host and port (native
@@ -625,8 +638,8 @@ off-scope requests.
 Every merged revision raises the version, numbered
 `MAJOR.MINOR[.PATCH[.REVISION]]` with trailing zeros left off: a feature takes
 1.1 to 1.2, a fix takes 1.2 to 1.2.1, and a small tweak takes 1.2.1 to
-1.2.1.1. `assay --version`, the report footer, the journal and mission
-write-ups all show it with the git build (`assay 1.1 (62d0e04)`), and each
+1.2.1.1. `assay --version` (and `assay mission --version`), the report footer, the journal and mission
+write-ups all show it with the git build (`assay 1.2 (af0d32c)`), and each
 version is tagged `v<version>` on `main`. What changed in each one is in
 [CHANGELOG.md](CHANGELOG.md).
 

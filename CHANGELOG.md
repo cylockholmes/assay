@@ -17,6 +17,16 @@ Add notes under **Unreleased** as you work, then run
 
 ## Unreleased
 
+## [1.2.1] - 2026-12-03
+
+### Fixed
+
+- `assay mission --version` prints the version and exits; it used to be passed to the scan and fail.
+
+### Changed
+
+- README: start-menu questions and their defaults, mission mode's up-front questions, current version example.
+
 ## [1.2] - 2026-12-02
 
 ### Changed

@@ -17,6 +17,17 @@ class EntryTests(unittest.TestCase):
             self.assertEqual(entry.main(["mission", "https://x.example", "--no-screens"]), 0)
             m.assert_called_once_with(["https://x.example", "--no-screens"])
 
+    def test_mission_reports_version_and_runs_nothing(self):
+        import contextlib
+        import io
+
+        import assay
+        buf = io.StringIO()
+        with mock.patch.object(mission, "mission") as run, contextlib.redirect_stdout(buf):
+            self.assertEqual(mission.main(["--version"]), 0)
+        run.assert_not_called()
+        self.assertEqual(buf.getvalue().strip(), assay.version_string())
+
     def test_other_commands_fall_through_to_cli(self):
         with mock.patch("assay.cli.main", return_value=7) as m:
             self.assertEqual(entry.main(["doctor"]), 7)

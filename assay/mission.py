@@ -1256,6 +1256,10 @@ def main(argv: list[str] | None = None) -> int:
     if any(a in ("-h", "--help") for a in argv):
         print(__doc__)
         return 0
+    if "--version" in argv:
+        from assay import version_string
+        print(version_string())
+        return 0
     ns, scan_args = split_args(argv)
     if not ns.name:
         ns.name = ask_codename(scan_args)
