@@ -17,6 +17,12 @@ Add notes under **Unreleased** as you work, then run
 
 ## Unreleased
 
+## [1.2.1.2] - 2026-12-03
+
+### Fixed
+
+- `dev/apt-keygen.sh` works on macOS (short GNUPGHOME path, loopback pinentry), refuses to print the key to a terminal, and fails instead of emitting an empty key.
+
 ## [1.2.1.1] - 2026-12-03
 
 ### Added

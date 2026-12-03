@@ -9,7 +9,7 @@ from __future__ import annotations
 # `python dev/release.py bump <part>`, which also dates CHANGELOG.md; CI
 # fails a pull request that leaves it unchanged. Between releases, builds are
 # told apart by the git commit appended at runtime (see version_string).
-__version__ = "1.2.1.1"
+__version__ = "1.2.1.2"
 
 
 def version_string() -> str:
