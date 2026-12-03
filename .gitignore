@@ -62,3 +62,4 @@ debian/*.substvars
 debian/*.debhelper.log
 debian/debhelper-build-stamp
 .pybuild/
+debian/*.debhelper
