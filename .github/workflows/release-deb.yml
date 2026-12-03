@@ -1,0 +1,185 @@
+# Builds the Debian package for a version tag, attaches it to that tag's
+# GitHub release, and publishes it to the signed apt repository on GitHub
+# Pages (the gh-pages branch).
+#
+# Triggered by tag-version.yml right after it creates v<version> (a tag pushed
+# with the default token cannot start another workflow by itself), by a
+# manually pushed v* tag, or by hand: Actions > Release deb > Run workflow,
+# choosing the tag as the ref.
+#
+# One-time setup is in the README ("Installing with apt"): an APT_GPG_PRIVATE_KEY
+# secret and Pages pointed at the gh-pages branch. Without the secret the .deb
+# is still built and attached to the release; only the apt repo step is skipped.
+
+name: Release deb
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write  # attach the .deb to the release, push gh-pages
+
+concurrency:
+  group: release-deb
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Debian stable ships the setuptools the package needs (>= 77) and is what
+    # Kali rolling tracks.
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+    steps:
+      - name: Build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git ca-certificates build-essential debhelper dh-python \
+            pybuild-plugin-pyproject python3-all python3-setuptools \
+            python3-wheel fakeroot lintian
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag matches the package version
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          version="$(python3 dev/release.py current)"
+          if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match assay/__init__.py version $version"
+            exit 1
+          fi
+
+      - name: Build the .deb
+        id: build
+        run: |
+          dev/build-deb.sh
+          echo "version=$(python3 dev/release.py current)" >> "$GITHUB_OUTPUT"
+
+      - name: Lint
+        run: lintian --no-tag-display-limit dist/*.deb || true
+
+      - name: Install it and smoke test
+        run: |
+          apt-get install -y --no-install-recommends ./dist/assay_*_all.deb
+          assay --version
+          assay modules
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: deb
+          path: dist/*.deb
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: deb
+          path: dist/
+
+      # Attach to the tag's release. If there is none yet, create it as a
+      # draft: publishing a release is what starts the PyPI upload
+      # (python-publish.yml), and that stays a deliberate step.
+      - name: Attach to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.deb --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist/*.deb --draft --title "assay ${TAG#v}" \
+              --notes "Debian package: \`sudo apt install ./assay_${TAG#v}_all.deb\`. See CHANGELOG.md." \
+              --repo "$GITHUB_REPOSITORY"
+          fi
+
+  apt-repo:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+    steps:
+      - name: Signing key present?
+        id: key
+        run: |
+          if [ -n "$APT_GPG_PRIVATE_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::APT_GPG_PRIVATE_KEY is not set; skipping the apt repository. See the README, 'Installing with apt'."
+          fi
+
+      - if: steps.key.outputs.present == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: deb
+          path: dist/
+
+      - if: steps.key.outputs.present == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          path: src
+
+      - name: Tools
+        if: steps.key.outputs.present == 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends reprepro gnupg
+
+      - name: Import the signing key
+        if: steps.key.outputs.present == 'true'
+        run: |
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          install -d -m 700 "$GNUPGHOME"
+          printf '%s' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          gpg --list-secret-keys --keyid-format long
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+
+      - name: Check out the repository branch
+        if: steps.key.outputs.present == 'true'
+        run: |
+          repo="https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads "$repo" gh-pages >/dev/null 2>&1; then
+            git clone --branch gh-pages --depth 1 "$repo" apt
+          else
+            git init -b gh-pages apt
+            git -C apt remote add origin "$repo"
+          fi
+
+      - name: Add the package and sign
+        if: steps.key.outputs.present == 'true'
+        run: |
+          cd apt
+          mkdir -p conf
+          cat > conf/distributions <<'EOF'
+          Origin: assay
+          Label: assay
+          Codename: stable
+          Suite: stable
+          Architectures: amd64 arm64 armhf i386
+          Components: main
+          Description: assay apt repository
+          SignWith: yes
+          EOF
+          for deb in ../dist/*.deb; do
+            reprepro -b . includedeb stable "$deb"
+          done
+          gpg --export > assay-archive-keyring.gpg
+          gpg --armor --export > assay-archive-keyring.asc
+          touch .nojekyll
+          cp ../src/dev/apt-index.html index.html
+
+      - name: Publish
+        if: steps.key.outputs.present == 'true'
+        run: |
+          cd apt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898341+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "apt repo: assay ${{ needs.build.outputs.version }}" || { echo "nothing to publish"; exit 0; }
+          git push origin gh-pages

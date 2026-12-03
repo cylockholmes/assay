@@ -58,6 +58,26 @@ assay asks for an engagement codename if you did not pass `-n`; press Enter to
 name the run after the target. The report opens as it starts filling and keeps
 refreshing while the scan runs — `--no-open` just prints the path.
 
+**With apt (Debian, Kali, WSL):** assay is also packaged as a signed apt
+repository, so it installs and updates like any other package:
+
+```bash
+curl -fsSL https://cylockholmes.github.io/assay/assay-archive-keyring.gpg \
+  | sudo tee /usr/share/keyrings/assay-archive-keyring.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/assay-archive-keyring.gpg] https://cylockholmes.github.io/assay stable main" \
+  | sudo tee /etc/apt/sources.list.d/assay.list
+sudo apt update && sudo apt install assay
+assay doctor
+assay install            # fetch the external scanners (nuclei, httpx, ...) it can use
+```
+
+`sudo apt update && sudo apt upgrade` then keeps it current. The package needs
+Python 3.11 or newer (Kali and Debian 12+ have it) and recommends `nmap`,
+`curl` and `jq`. To skip the repository, download `assay_<version>_all.deb`
+from the [releases page](https://github.com/cylockholmes/assay/releases) and
+`sudo apt install ./assay_<version>_all.deb`. Maintainers: see
+[Releasing the apt package](CONTRIBUTING.md#releasing-the-apt-package).
+
 **assay only, bring your own tools:**
 
 ```bash

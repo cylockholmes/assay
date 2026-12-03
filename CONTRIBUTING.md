@@ -38,6 +38,35 @@ lives) and dates the changelog section. Merging to `main` tags the commit
 release from that tag. Dependabot PRs and PRs labelled `skip-version` are
 exempt from the check.
 
+## Releasing the apt package
+
+Nothing to do per release: when a merge to `main` raises the version,
+`tag-version.yml` tags it and starts `release-deb.yml`, which builds
+`assay_<version>_all.deb` in a Debian container, smoke-tests it, attaches it to
+that tag's GitHub release (as a draft if none exists, so PyPI publishing stays
+a deliberate step), and adds it to the signed apt repository on the `gh-pages`
+branch. Build one locally with `dev/build-deb.sh` (needs `debhelper`,
+`dh-python`, `pybuild-plugin-pyproject`, `python3-setuptools` >= 77, `fakeroot`).
+The package metadata is in `debian/`; its version is `__version__`, and
+`debian/changelog` is generated, not committed.
+
+One-time setup (repository owner):
+
+1. Make the signing key and store it as a repository secret. The private key
+   is piped straight into the secret and never written to disk:
+
+   ```bash
+   dev/apt-keygen.sh | gh secret set APT_GPG_PRIVATE_KEY --repo cylockholmes/assay
+   ```
+
+2. Run the workflow once so `gh-pages` exists: Actions > Release deb > Run
+   workflow, with the latest `v*` tag as the ref.
+3. Settings > Pages > Source: **Deploy from a branch**, branch `gh-pages`,
+   folder `/ (root)`.
+
+Without the secret the workflow still builds the `.deb` and attaches it to the
+release; only the apt repository step is skipped (with a warning).
+
 ## Guidelines
 
 - Every subprocess call is an argv list; never use `shell=True`.

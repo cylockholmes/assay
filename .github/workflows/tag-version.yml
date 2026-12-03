@@ -3,8 +3,13 @@
 # with the version's CHANGELOG.md section as the tag message. A push that
 # leaves the version alone (its tag already exists) does nothing.
 #
-# Publishing to PyPI stays a deliberate step: create a GitHub release from the
-# tag and python-publish.yml takes it from there.
+# It then starts release-deb.yml for the new tag (a tag pushed with the default
+# token cannot trigger that workflow on its own), which builds the .deb and
+# updates the apt repository.
+#
+# Publishing to PyPI stays a deliberate step: publish the draft release that
+# release-deb.yml prepares (or create a release from the tag) and
+# python-publish.yml takes it from there.
 
 name: Tag version
 
@@ -16,6 +21,7 @@ on:
 
 permissions:
   contents: write  # to push the tag
+  actions: write   # to start release-deb.yml
 
 concurrency:
   group: tag-version
@@ -34,6 +40,8 @@ jobs:
           python-version: "3.14"
 
       - name: Tag v<version> if it is new
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           version="$(python dev/release.py current)"
           tag="v$version"
@@ -47,3 +55,4 @@ jobs:
           git tag -a "$tag" -F /tmp/tag-msg.txt "$GITHUB_SHA"
           git push origin "$tag"
           echo "Tagged $GITHUB_SHA as $tag" >> "$GITHUB_STEP_SUMMARY"
+          gh workflow run release-deb.yml --ref "$tag"
