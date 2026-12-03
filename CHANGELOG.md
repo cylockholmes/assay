@@ -17,11 +17,21 @@ Add notes under **Unreleased** as you work, then run
 
 ## Unreleased
 
-## [1.2.0.1] - 2026-12-03
+## [1.2.1.1] - 2026-12-03
 
 ### Added
 
 - Debian package: `debian/` plus `dev/build-deb.sh` build `assay_<version>_all.deb`. `release-deb.yml` builds it for each version tag, attaches it to the release and publishes it to a signed apt repository on GitHub Pages, so `sudo apt install assay` works (README: install with apt). `dev/apt-keygen.sh` makes the signing key.
+
+## [1.2.1] - 2026-12-03
+
+### Fixed
+
+- `assay mission --version` prints the version and exits; it used to be passed to the scan and fail.
+
+### Changed
+
+- README: start-menu questions and their defaults, mission mode's up-front questions, current version example.
 
 ## [1.2] - 2026-12-02
 
